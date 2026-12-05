@@ -9,6 +9,15 @@ publishes, so keep it factual and written for the people upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Storage discovery no longer blocks server threads.** Reading the mount table and
+  measuring each mount now run off the async runtime, under a shared limit of four
+  concurrent probes and a five-second deadline per probe. A mount that does not
+  answer in time, such as an unreachable NFS share, is reported with health
+  `unavailable` instead of stalling other requests. While earlier probes are still
+  stuck, a new discovery request returns `503 DISCOVERY_FAILED`.
+
 ## [0.3.0] - 2026-10-29
 
 A minor release: a written compatibility promise, a start-up check that refuses
