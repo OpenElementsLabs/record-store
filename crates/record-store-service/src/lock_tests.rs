@@ -1,9 +1,9 @@
 //! Object Lock policy at the service layer: bypass auditing and defaults.
 
-use chrono::{Duration, Utc};
 use record_store_audit::{AuditQuery, AuditRepository, AuditResult};
 use record_store_core::{
     BucketName, ObjectKey, ObjectLockConfiguration, ObjectLockState, Retention, RetentionMode,
+    Timestamp, time,
 };
 
 use crate::test_support::{body, services_with_audit};
@@ -43,7 +43,7 @@ async fn every_governance_bypass_is_recorded_whether_or_not_it_succeeds() {
             object_lock: Some(ObjectLockState {
                 retention: Some(Retention {
                     mode: RetentionMode::Governance,
-                    retain_until: Utc::now() + Duration::days(30),
+                    retain_until: Timestamp::now() + time::days(30),
                 }),
                 legal_hold: false,
             }),
@@ -63,7 +63,7 @@ async fn every_governance_bypass_is_recorded_whether_or_not_it_succeeds() {
             object_lock: Some(ObjectLockState {
                 retention: Some(Retention {
                     mode: RetentionMode::Compliance,
-                    retain_until: Utc::now() + Duration::days(30),
+                    retain_until: Timestamp::now() + time::days(30),
                 }),
                 legal_hold: false,
             }),
@@ -184,7 +184,7 @@ async fn a_bypass_is_refused_when_no_durable_trail_exists_to_record_it() {
             object_lock: Some(ObjectLockState {
                 retention: Some(Retention {
                     mode: RetentionMode::Governance,
-                    retain_until: Utc::now() + Duration::days(30),
+                    retain_until: Timestamp::now() + time::days(30),
                 }),
                 legal_hold: false,
             }),
@@ -300,7 +300,7 @@ async fn a_bucket_default_is_applied_to_writes_that_name_no_lock() {
         .retention
         .expect("the bucket default applies to a write that named no lock");
     assert_eq!(retention.mode, RetentionMode::Compliance);
-    assert!(retention.retain_until > Utc::now() + Duration::days(6));
+    assert!(retention.retain_until > Timestamp::now() + time::days(6));
 }
 
 /// A background worker is not a person exercising a permission, so it carries
@@ -333,7 +333,7 @@ async fn the_retention_report_separates_held_versions_from_elapsed_ones() {
             object_lock: Some(ObjectLockState {
                 retention: Some(Retention {
                     mode: RetentionMode::Compliance,
-                    retain_until: Utc::now() + Duration::days(30),
+                    retain_until: Timestamp::now() + time::days(30),
                 }),
                 legal_hold: false,
             }),
@@ -353,7 +353,7 @@ async fn the_retention_report_separates_held_versions_from_elapsed_ones() {
             object_lock: Some(ObjectLockState {
                 retention: Some(Retention {
                     mode: RetentionMode::Governance,
-                    retain_until: Utc::now() - Duration::days(1),
+                    retain_until: Timestamp::now() - time::days(1),
                 }),
                 legal_hold: false,
             }),

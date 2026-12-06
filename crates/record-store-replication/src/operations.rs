@@ -7,14 +7,13 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use chrono::Utc;
 use record_store_cluster::{
     ClusterCommand, ClusterOperation, ClusterOperationKind, ClusterOperationState, ClusterTopology,
     DecommissionSafety, DeviceRecord, DeviceState, IssuedJoinToken, JoinToken, NodeState,
     PlacementPolicy, StorageClass, StoragePolicy,
 };
 use record_store_consensus::{ClusterWrite, MetadataConsensus};
-use record_store_core::{ClusterOperationId, DeviceId, NodeId};
+use record_store_core::{ClusterOperationId, DeviceId, NodeId, Timestamp};
 use thiserror::Error;
 use tracing::info;
 
@@ -171,7 +170,7 @@ impl ClusterOperations {
                     state: ClusterOperationState::Cancelled,
                     progress: operation.progress,
                     message: Some("node resumed".into()),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 })
                 .await?;
             }
@@ -222,7 +221,7 @@ impl ClusterOperations {
                 state: wanted,
                 progress: operation.progress,
                 message: Some(message.to_owned()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await?;
             changed += 1;
@@ -250,7 +249,7 @@ impl ClusterOperations {
             .map_err(|error| OperationError::Cluster(error.to_string()))?;
         self.apply(ClusterCommand::UpdateConfig {
             config: Box::new(config),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?;
         info!(bytes_per_second, "rebalance throttle changed");
@@ -438,7 +437,7 @@ impl ClusterOperations {
             .map_err(|error| OperationError::Cluster(error.to_string()))?;
         self.apply(ClusterCommand::PutStoragePolicy {
             policy: Box::new(policy.clone()),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?;
         info!(class = %policy.class, "storage policy committed");
@@ -466,7 +465,7 @@ impl ClusterOperations {
         }
         self.apply(ClusterCommand::DeleteStoragePolicy {
             class: class.clone(),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?;
         info!(%class, "storage policy removed");
@@ -633,7 +632,7 @@ impl ClusterOperations {
     pub async fn rebalance(&self) -> Result<ClusterOperation, OperationError> {
         self.require_leadership().await?;
         let operation =
-            ClusterOperation::planning(ClusterOperationKind::Rebalance, None, Utc::now());
+            ClusterOperation::planning(ClusterOperationKind::Rebalance, None, Timestamp::now());
         self.apply(ClusterCommand::StartOperation {
             operation: Box::new(operation.clone()),
         })
@@ -655,7 +654,7 @@ impl ClusterOperations {
                 ..record_store_cluster::OperationProgress::default()
             },
             message: Some(format!("{planned} movement(s) planned")),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?;
         self.context
@@ -672,7 +671,7 @@ impl ClusterOperations {
         lifetime_seconds: u64,
         description: String,
     ) -> Result<IssuedJoinToken, OperationError> {
-        let issued = JoinToken::issue(lifetime_seconds, 1, description, Utc::now());
+        let issued = JoinToken::issue(lifetime_seconds, 1, description, Timestamp::now());
         self.apply(ClusterCommand::IssueJoinToken {
             token: Box::new(issued.record.clone()),
         })
@@ -687,7 +686,7 @@ impl ClusterOperations {
     ) -> Result<(), OperationError> {
         self.apply(ClusterCommand::RevokeJoinToken {
             token_id,
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
     }
@@ -702,7 +701,7 @@ impl ClusterOperations {
             .map_err(|error| OperationError::Cluster(error.to_string()))?;
         self.apply(ClusterCommand::UpdateConfig {
             config: Box::new(config),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
     }
@@ -749,7 +748,7 @@ impl ClusterOperations {
                 return Ok(operation);
             }
         }
-        let operation = ClusterOperation::planning(kind, Some(node_id), Utc::now());
+        let operation = ClusterOperation::planning(kind, Some(node_id), Timestamp::now());
         self.apply(ClusterCommand::StartOperation {
             operation: Box::new(operation.clone()),
         })
@@ -778,7 +777,7 @@ impl ClusterOperations {
             node_id,
             state,
             reason: Some(reason.to_owned()),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
     }
@@ -809,7 +808,7 @@ impl ClusterOperations {
             node_id,
             device_id,
             state,
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?;
         info!(%node_id, %device_id, %state, "device lifecycle changed");

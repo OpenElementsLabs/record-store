@@ -22,6 +22,7 @@ mod range;
 mod redb_open;
 mod shard;
 mod storage_class;
+pub mod time;
 mod trusted_proxy;
 
 pub use checksum::{Checksum, ChecksumAlgorithm, ETag};
@@ -50,4 +51,5 @@ pub use range::{ByteRange, PartNumber, ResolvedByteRange};
 pub use redb_open::{DEFAULT_CACHE_BYTES, open_database, open_database_with_cache};
 pub use shard::{ShardIndex, ShardKind, ShardState};
 pub use storage_class::StorageClass;
+pub use time::{SignedDuration, Timestamp};
 pub use trusted_proxy::TrustedProxies;

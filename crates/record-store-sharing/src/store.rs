@@ -18,8 +18,9 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use chrono::{DateTime, Utc};
-use record_store_core::{BucketId, EmbedLinkId, ObjectKey, ShareLinkId, open_database};
+use record_store_core::{
+    BucketId, EmbedLinkId, ObjectKey, ShareLinkId, SignedDuration, Timestamp, open_database,
+};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
@@ -94,7 +95,7 @@ pub struct CapabilityStore {
     encryption_key: Arc<Zeroizing<[u8; 32]>>,
     /// How stale a recorded access time may become before a read path pays for
     /// a write to refresh it.
-    telemetry_interval: chrono::Duration,
+    telemetry_interval: SignedDuration,
 }
 
 impl std::fmt::Debug for CapabilityStore {
@@ -114,14 +115,14 @@ impl CapabilityStore {
     /// working across a key change, and only the ability to redisplay its URL is
     /// lost — which the API reports rather than hides.
     pub async fn open(path: impl AsRef<Path>, key_material: &[u8]) -> Result<Self, SharingError> {
-        Self::open_with_telemetry_interval(path, key_material, chrono::Duration::seconds(60)).await
+        Self::open_with_telemetry_interval(path, key_material, SignedDuration::from_secs(60)).await
     }
 
     /// Opens the store with an explicit access-telemetry write interval.
     pub async fn open_with_telemetry_interval(
         path: impl AsRef<Path>,
         key_material: &[u8],
-        telemetry_interval: chrono::Duration,
+        telemetry_interval: SignedDuration,
     ) -> Result<Self, SharingError> {
         let path = path.as_ref().to_path_buf();
         let encryption_key = derive_encryption_key(key_material)?;
@@ -275,7 +276,7 @@ impl CapabilityStore {
     pub async fn revoke_share(
         &self,
         id: ShareLinkId,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<ShareLink>, SharingError> {
         self.mutate_share(id, move |link| {
             if link.revoked_at.is_none() {
@@ -360,7 +361,7 @@ impl CapabilityStore {
     pub async fn consume_share_access(
         &self,
         id: ShareLinkId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<ShareLink, AccessRefusal>, SharingError> {
         let telemetry_interval = self.telemetry_interval;
         let database = Arc::clone(&self.database);
@@ -391,7 +392,7 @@ impl CapabilityStore {
             let stale = stored
                 .link
                 .last_accessed_at
-                .is_none_or(|last| now.signed_duration_since(last) >= telemetry_interval);
+                .is_none_or(|last| now.duration_since(last) >= telemetry_interval);
             stored.link.access_count = stored.link.access_count.saturating_add(1);
             stored.link.last_accessed_at = Some(now);
             // A budgeted share must be written on every access, because the
@@ -616,7 +617,7 @@ impl CapabilityStore {
     pub async fn revoke_embed(
         &self,
         id: EmbedLinkId,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<EmbedLink>, SharingError> {
         self.mutate_embed(id, move |link| {
             if link.revoked_at.is_none() {
@@ -632,7 +633,7 @@ impl CapabilityStore {
         &self,
         id: EmbedLinkId,
         origins: Vec<AllowedOrigin>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<EmbedLink>, SharingError> {
         self.mutate_embed(id, move |link| {
             link.allowed_origins = origins;
@@ -651,7 +652,7 @@ impl CapabilityStore {
     pub async fn record_embed_access(
         &self,
         id: EmbedLinkId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), SharingError> {
         let interval = self.telemetry_interval;
         let database = Arc::clone(&self.database);
@@ -669,7 +670,7 @@ impl CapabilityStore {
                 stored
                     .link
                     .last_accessed_at
-                    .is_none_or(|last| now.signed_duration_since(last) >= interval)
+                    .is_none_or(|last| now.duration_since(last) >= interval)
             };
             if !stale {
                 return Ok(());
@@ -1079,8 +1080,9 @@ fn backend(operation: &'static str, error: impl std::fmt::Display) -> SharingErr
 mod tests {
     use std::str::FromStr;
 
-    use chrono::Utc;
-    use record_store_core::{BucketId, BucketName, ObjectKey, ShareLinkId};
+    use record_store_core::{
+        BucketId, BucketName, ObjectKey, ShareLinkId, SignedDuration, Timestamp,
+    };
 
     use crate::test_support::{embed_request, service, share_request};
     use crate::{CreateEmbedRequest, CreateShareRequest, SharingPolicy, SharingService};
@@ -1108,7 +1110,7 @@ mod tests {
     #[tokio::test]
     async fn a_share_is_reachable_by_identifier_digest_and_object() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let request = share_request();
         let bucket_id = request.bucket_id;
         let key = request.key.clone();
@@ -1149,7 +1151,7 @@ mod tests {
     #[tokio::test]
     async fn the_object_index_never_returns_another_objects_capability() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let first = share_request();
         let bucket_id = first.bucket_id;
         let key = first.key.clone();
@@ -1179,7 +1181,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_a_share_records_the_withdrawal_without_erasing_it() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_share(share_request(), now)
             .await
@@ -1201,7 +1203,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_the_same_share_twice_keeps_the_first_withdrawal_time() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_share(share_request(), now)
             .await
@@ -1219,7 +1221,7 @@ mod tests {
             .expect("share")
             .revoked_at;
 
-        let later = now + chrono::Duration::hours(1);
+        let later = now + SignedDuration::from_hours(1);
         service
             .revoke_share(issued.link.id, later)
             .await
@@ -1237,7 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_share_removes_it_from_every_index() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let request = share_request();
         let bucket_id = request.bucket_id;
         let key = request.key.clone();
@@ -1286,7 +1288,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_can_be_revealed_again_and_matches_the_issued_one() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_share(share_request(), now)
             .await
@@ -1317,7 +1319,7 @@ mod tests {
     #[tokio::test]
     async fn embeds_are_reachable_by_identifier_digest_and_object() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let request = embed_request("image/png");
         let bucket_id = request.bucket_id;
         let key = request.key.clone();
@@ -1359,7 +1361,7 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_embed_is_gone_from_every_index() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_embed(embed_request("image/png"), now)
             .await
@@ -1391,7 +1393,7 @@ mod tests {
     #[tokio::test]
     async fn an_embed_token_can_be_revealed_again() {
         let service = sharing().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_embed(embed_request("image/png"), now)
             .await

@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use record_store_cluster::ClusterOperationKind;
-use record_store_core::NodeId;
+use record_store_core::{NodeId, Timestamp};
 use record_store_replication::{ClusterStatus, OperationError};
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -225,7 +225,7 @@ pub(crate) const fn default_join_token_lifetime() -> u64 {
 pub(crate) struct IssuedJoinTokenResponse {
     id: record_store_core::JoinTokenId,
     token: String,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: Timestamp,
 }
 
 pub(crate) async fn issue_cluster_join_token(

@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use record_store_cluster::{
     ClusterConfig, FailureDomain, NodeCapacity, NodeRegistration, NodeVersions, ProtocolVersion,
     StorageClass,
 };
 use record_store_consensus::{ClusterWrite, ConsensusError, MetadataConsensus};
-use record_store_core::{Checksum, ClusterId, DeviceId, NodeId, ObjectId, PayloadFormat};
+use record_store_core::{
+    Checksum, ClusterId, DeviceId, NodeId, ObjectId, PayloadFormat, Timestamp,
+};
 use record_store_protocol::{
     consensus_v1::{
         ConsensusEnvelope, ConsensusReply, ForwardWriteRequest, ForwardWriteResponse,
@@ -796,10 +797,10 @@ fn registration_from(
     .map_err(|error| Status::invalid_argument(error.to_string()))?;
     let failure_domain = FailureDomain::new(profile.failure_domain.clone().into_iter().collect())
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    let started_at: DateTime<Utc> = profile
+    let started_at: Timestamp = profile
         .started_at
-        .parse::<DateTime<Utc>>()
-        .unwrap_or_else(|_| Utc::now());
+        .parse::<Timestamp>()
+        .unwrap_or_else(|_| Timestamp::now());
     Ok(NodeRegistration {
         node_id,
         versions: versions_from(descriptor),

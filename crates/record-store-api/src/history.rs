@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use record_store_core::Timestamp;
 use record_store_service::ServiceMetricsSnapshot;
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +44,7 @@ pub const SAMPLE_CAPACITY: usize = 240;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsSample {
     /// When the reading was taken.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// Total service operations started.
     pub requests: u64,
     /// Total service operations that returned an error.
@@ -58,7 +58,7 @@ pub struct MetricsSample {
 impl MetricsSample {
     /// Builds a sample from a counter snapshot taken at `at`.
     #[must_use]
-    pub const fn new(at: DateTime<Utc>, metrics: ServiceMetricsSnapshot) -> Self {
+    pub const fn new(at: Timestamp, metrics: ServiceMetricsSnapshot) -> Self {
         Self {
             at,
             requests: metrics.requests,
@@ -79,19 +79,19 @@ pub struct MetricsHistoryResponse {
     pub capacity: usize,
     /// When this process started sampling. A window shorter than the retention
     /// means the server restarted, not that traffic stopped.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// Samples, oldest first.
     pub samples: Vec<MetricsSample>,
     /// The server's clock when it answered. A client that samples on its own
     /// clock uses this to place these samples on it, so the two never mix.
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 /// A bounded ring of counter readings.
 #[derive(Debug)]
 pub struct MetricsHistory {
     samples: Mutex<VecDeque<MetricsSample>>,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     capacity: usize,
     interval_seconds: u64,
 }
@@ -99,17 +99,13 @@ pub struct MetricsHistory {
 impl MetricsHistory {
     /// Creates a history with the default cadence and retention.
     #[must_use]
-    pub fn new(started_at: DateTime<Utc>) -> Self {
+    pub fn new(started_at: Timestamp) -> Self {
         Self::with_capacity(started_at, SAMPLE_CAPACITY, SAMPLE_INTERVAL_SECONDS)
     }
 
     /// Creates a history with an explicit bound, for tests.
     #[must_use]
-    pub fn with_capacity(
-        started_at: DateTime<Utc>,
-        capacity: usize,
-        interval_seconds: u64,
-    ) -> Self {
+    pub fn with_capacity(started_at: Timestamp, capacity: usize, interval_seconds: u64) -> Self {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(capacity.min(SAMPLE_CAPACITY))),
             started_at,
@@ -151,23 +147,23 @@ impl MetricsHistory {
             capacity: self.capacity,
             started_at: self.started_at,
             samples,
-            now: Utc::now(),
+            now: Timestamp::now(),
         }
     }
 }
 
 impl MetricsHistory {
     /// Samples the current counters into the ring.
-    pub fn observe(self: &Arc<Self>, at: DateTime<Utc>, metrics: ServiceMetricsSnapshot) {
+    pub fn observe(self: &Arc<Self>, at: Timestamp, metrics: ServiceMetricsSnapshot) {
         self.record(MetricsSample::new(at, metrics));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Duration;
 
     use super::*;
+    use record_store_core::{SignedDuration, Timestamp};
 
     fn counters(requests: u64) -> ServiceMetricsSnapshot {
         ServiceMetricsSnapshot {
@@ -184,11 +180,11 @@ mod tests {
 
     #[test]
     fn samples_are_returned_oldest_first() {
-        let start = Utc::now();
+        let start = Timestamp::now();
         let history = MetricsHistory::new(start);
         for index in 0..5_u64 {
             history.record(MetricsSample::new(
-                start + Duration::seconds(index as i64 * 15),
+                start + SignedDuration::from_secs(index as i64 * 15),
                 counters(index),
             ));
         }
@@ -203,11 +199,11 @@ mod tests {
     /// it a busy node would grow one sample every fifteen seconds forever.
     #[test]
     fn the_ring_never_grows_past_its_capacity() {
-        let start = Utc::now();
+        let start = Timestamp::now();
         let history = MetricsHistory::with_capacity(start, 4, 15);
         for index in 0..100_u64 {
             history.record(MetricsSample::new(
-                start + Duration::seconds(index as i64 * 15),
+                start + SignedDuration::from_secs(index as i64 * 15),
                 counters(index),
             ));
         }
@@ -222,18 +218,18 @@ mod tests {
     /// a consumer compute a negative rate from a scheduling artefact.
     #[test]
     fn an_out_of_order_sample_is_ignored() {
-        let start = Utc::now();
+        let start = Timestamp::now();
         let history = MetricsHistory::new(start);
         history.record(MetricsSample::new(
-            start + Duration::seconds(30),
+            start + SignedDuration::from_secs(30),
             counters(10),
         ));
         history.record(MetricsSample::new(
-            start + Duration::seconds(15),
+            start + SignedDuration::from_secs(15),
             counters(5),
         ));
         history.record(MetricsSample::new(
-            start + Duration::seconds(30),
+            start + SignedDuration::from_secs(30),
             counters(7),
         ));
 
@@ -244,7 +240,7 @@ mod tests {
 
     #[test]
     fn an_empty_history_still_describes_itself() {
-        let start = Utc::now();
+        let start = Timestamp::now();
         let response = MetricsHistory::new(start).response();
         assert!(response.samples.is_empty());
         assert_eq!(response.capacity, SAMPLE_CAPACITY);
@@ -260,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_sample_carries_every_counter_the_charts_draw() {
-        let at = Utc::now();
+        let at = Timestamp::now();
         let sample = MetricsSample::new(at, counters(4));
         assert_eq!(sample.at, at);
         assert_eq!(sample.requests, 4);

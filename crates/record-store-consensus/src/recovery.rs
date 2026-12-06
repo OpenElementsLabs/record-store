@@ -27,16 +27,15 @@
 //! every recovery stamps a distinct lineage into the cluster identity, which
 //! makes the split detectable the moment the two meet.
 
+use record_store_core::{ClusterId, NodeId, Timestamp, open_database};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use chrono::Utc;
-use openraft::{LogId, Membership};
+use openraft::Membership;
 use record_store_cluster::{ClusterCatalog, ClusterCommand, ClusterIdentity, NodeState};
-use record_store_core::{ClusterId, NodeId, open_database};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -46,7 +45,7 @@ use uuid::Uuid;
 use crate::{
     log_store::{COMMITTED, ENTRIES, LAST_PURGED, STATE},
     state_machine::{read_applied_state, record_membership},
-    types::{ConsensusMembership, MemberId, MemberNode},
+    types::{ConsensusLogId, ConsensusMembership, MemberId, MemberNode},
 };
 
 /// File names inside a member's consensus directory.
@@ -335,7 +334,7 @@ async fn assess(directory: &Path) -> Result<RecoveryAssessment, RecoveryError> {
 /// Reads the applied position and membership off the state database.
 async fn applied_state(
     state: &Arc<Database>,
-) -> Result<(Option<LogId<MemberId>>, ConsensusMembership), RecoveryError> {
+) -> Result<(Option<ConsensusLogId>, ConsensusMembership), RecoveryError> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
         let read = state.begin_read().map_err(storage("read"))?;
@@ -469,9 +468,9 @@ async fn rebuild(
         .filter(|id| *id != intent.member_id)
         .collect();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let recovery_id = Uuid::new_v4();
-    let rebuilt = single_member_membership(intent, last_applied);
+    let rebuilt = single_member_membership(intent, last_applied)?;
 
     // The membership change and the cluster's record of the recovery commit in
     // one transaction. Half of this would be worse than neither: a group that
@@ -538,7 +537,10 @@ async fn rebuild(
     })
 }
 
-fn single_member_membership(intent: &RecoveryIntent, at: LogId<MemberId>) -> ConsensusMembership {
+fn single_member_membership(
+    intent: &RecoveryIntent,
+    at: ConsensusLogId,
+) -> Result<ConsensusMembership, RecoveryError> {
     let voters: BTreeSet<MemberId> = [intent.member_id].into_iter().collect();
     let nodes: BTreeMap<MemberId, MemberNode> = [(
         intent.member_id,
@@ -548,7 +550,9 @@ fn single_member_membership(intent: &RecoveryIntent, at: LogId<MemberId>) -> Con
     )]
     .into_iter()
     .collect();
-    ConsensusMembership::new(Some(at), Membership::new(vec![voters], nodes))
+    let membership =
+        Membership::new(vec![voters], nodes).map_err(storage("built into a membership"))?;
+    Ok(ConsensusMembership::new(Some(at), membership))
 }
 
 /// Discards the log and anchors it at the applied position.
@@ -557,7 +561,7 @@ fn single_member_membership(intent: &RecoveryIntent, at: LogId<MemberId>) -> Con
 /// would be pointless — or was never committed here, in which case keeping it
 /// would let the recovered member resurrect a decision the old quorum may never
 /// have made. Returning the count is how the report can state the loss.
-async fn reset_log(directory: &Path, last_applied: LogId<MemberId>) -> Result<u64, RecoveryError> {
+async fn reset_log(directory: &Path, last_applied: ConsensusLogId) -> Result<u64, RecoveryError> {
     let path = log_path(directory);
     if !path.exists() {
         return Ok(0);
@@ -568,7 +572,7 @@ async fn reset_log(directory: &Path, last_applied: LogId<MemberId>) -> Result<u6
 
 fn reset_log_blocking(
     log: &Arc<Database>,
-    last_applied: LogId<MemberId>,
+    last_applied: ConsensusLogId,
 ) -> Result<u64, RecoveryError> {
     let write = log.begin_write().map_err(storage("write the log"))?;
     let discarded;

@@ -164,12 +164,12 @@ mod tests {
     use crate::test_support::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
-    use chrono::Utc;
+    use record_store_core::Timestamp;
 
     #[tokio::test]
     async fn bucket_cors_controls_preflights_and_actual_presigned_responses() {
         let (_directory, application, _credentials) = test_router().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let create = signed_request(
             Method::PUT,
             "/browser-bucket",

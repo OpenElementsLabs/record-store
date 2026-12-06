@@ -45,6 +45,6 @@ pub use repository::{
 };
 pub use state_machine::{ReplicatedState, StateMachineError, StateMachineStore};
 pub use types::{
-    ConsensusEntry, ConsensusLogId, ConsensusMembership, MemberId, MemberNode,
-    RecordStoreTypeConfig,
+    ConsensusEntry, ConsensusLogId, ConsensusMembership, ConsensusVote, MemberId, MemberNode,
+    RecordStoreTypeConfig, SnapshotData,
 };

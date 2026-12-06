@@ -9,6 +9,39 @@ publishes, so keep it factual and written for the people upgrading.
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Clustered deployments restart every member together.** The internal protocol
+  moves to major version 2 because metadata consensus now runs on openraft 0.10,
+  whose messages differ from 0.9's. A member on this release refuses peers on an
+  older one, and the other way round, so a rolling upgrade is not possible: stop
+  every member, replace the binary or image, then start them all. The consensus
+  log, vote, applied position and snapshots on disk are read unchanged; nothing is
+  migrated. Standalone deployments are not affected.
+
+### Changed
+
+- **Metadata consensus moves from openraft 0.9 to 0.10.** Members still send
+  snapshots in chunks over the existing internal RPC. A newly elected leader
+  only accepts writes once a quorum has acknowledged it; writes that arrive in
+  that window, usually one heartbeat long, wait for it and then proceed instead of
+  failing.
+- **Timestamps are handled by `jiff` instead of `chrono`.** Every stored and
+  transmitted form is unchanged: JSON in stored records and the management API,
+  RFC 3339 in S3 listings, ISO 8601 with milliseconds in Object Lock XML, HTTP
+  dates in headers, and the microseconds the audit chain hashes. Two edge cases
+  differ: a leap second (`:60`) in an incoming date is read as `:59`, and the
+  latest representable time is the end of the year 9999.
+
+### Security
+
+- `chrono` is no longer used, which closes RUSTSEC-2026-0543 (`chrono` is
+  unmaintained). It came both from Record Store's own crates and through
+  openraft 0.9.
+- `url` moves from 2.5.8 to 2.5.9 (with `form_urlencoded` 1.2.3), closing
+  RUSTSEC-2026-0592, and `quinn-udp` from 0.5.15 to 0.5.16, closing
+  RUSTSEC-2026-0538. `pin-project-lite` moves from the yanked 0.2.17 to 0.2.19.
+
 ### Fixed
 
 - **Storage discovery no longer blocks server threads.** Reading the mount table and

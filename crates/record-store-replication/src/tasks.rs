@@ -11,14 +11,13 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
 use futures_util::TryStreamExt;
 use record_store_cluster::{
     ClusterCommand, ClusterOperationState, DeviceRecord, PayloadPlacement, Replica, ReplicaState,
     ReplicaTask, ReplicaTaskKind, ReplicaTaskState,
 };
 use record_store_consensus::ClusterWrite;
-use record_store_core::{Checksum, DeviceId, NodeId, ObjectId, PayloadFormat};
+use record_store_core::{Checksum, DeviceId, NodeId, ObjectId, PayloadFormat, Timestamp};
 use record_store_storage::{StorageError, WriteReplicaRequest, upload_stream};
 use tracing::{debug, info, warn};
 
@@ -168,7 +167,7 @@ impl TaskExecutor {
                         task_id: task.id,
                         node_id: Some(self.context.node_id),
                         fence,
-                        at: Utc::now(),
+                        at: Timestamp::now(),
                     }
                 }
                 Err(reason) => {
@@ -179,7 +178,7 @@ impl TaskExecutor {
                         fence,
                         reason,
                         maximum_attempts: limits.maximum_attempts,
-                        at: Utc::now(),
+                        at: Timestamp::now(),
                     }
                 }
             };
@@ -217,7 +216,7 @@ impl TaskExecutor {
                 ClusterCommand::AcknowledgeTombstone {
                     object_id,
                     node_id: self.context.node_id,
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 },
             ))
             .await
@@ -366,13 +365,13 @@ impl TaskExecutor {
             device_id,
             placement.size,
             placement.checksum.clone(),
-            Utc::now(),
+            Timestamp::now(),
         );
         self.context
             .commit(ClusterWrite::cluster(ClusterCommand::UpsertReplica {
                 object_id: placement.object_id,
                 replica: Box::new(replica),
-                at: Utc::now(),
+                at: Timestamp::now(),
             }))
             .await
             .map_err(|error| error.to_string())
@@ -432,7 +431,7 @@ impl TaskExecutor {
             .commit(ClusterWrite::cluster(ClusterCommand::RemoveReplica {
                 object_id: placement.object_id,
                 node_id: source,
-                at: Utc::now(),
+                at: Timestamp::now(),
             }))
             .await
             .map_err(|error| error.to_string())

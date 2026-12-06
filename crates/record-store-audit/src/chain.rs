@@ -167,8 +167,7 @@ pub fn parse_digest(value: &str) -> Result<Digest32, AuditError> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use chrono::{DateTime, Utc};
-    use record_store_core::AuditEventId;
+    use record_store_core::{AuditEventId, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -177,7 +176,7 @@ mod tests {
     fn event(operation: &str) -> AuditEvent {
         AuditEvent {
             event_id: AuditEventId::from_uuid(Uuid::from_u128(1)),
-            timestamp: DateTime::<Utc>::from_timestamp_micros(1_772_000_000_000_000)
+            timestamp: Timestamp::from_unix_micros(1_772_000_000_000_000)
                 .expect("fixture timestamp"),
             request_id: None,
             principal: "system:test".into(),

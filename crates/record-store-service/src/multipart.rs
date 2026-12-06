@@ -2,9 +2,8 @@
 
 use std::sync::atomic::Ordering;
 
-use chrono::Utc;
 use record_store_core::{
-    BucketName, MultipartUpload, MultipartUploadState, ObjectKey, PartNumber, UploadId,
+    BucketName, MultipartUpload, MultipartUploadState, ObjectKey, PartNumber, Timestamp, UploadId,
     UploadedPart,
 };
 use record_store_metadata::ListMultipartUploadsRequest as MetadataMultipartListRequest;
@@ -31,7 +30,7 @@ impl ObjectService {
             content_type: request.content_type,
             custom_metadata: request.custom_metadata,
             object_lock,
-            initiated_at: Utc::now(),
+            initiated_at: Timestamp::now(),
             state: MultipartUploadState::Active,
         };
         self.metadata.create_multipart_upload(&upload).await?;

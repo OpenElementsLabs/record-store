@@ -8,18 +8,19 @@ use tracing::error;
 
 use crate::error::ApiError;
 use crate::*;
+use record_store_core::Timestamp;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct AuditQueryParameters {
-    since: Option<chrono::DateTime<chrono::Utc>>,
-    until: Option<chrono::DateTime<chrono::Utc>>,
+    since: Option<Timestamp>,
+    until: Option<Timestamp>,
     principal: Option<String>,
     operation: Option<String>,
     resource: Option<String>,
     result: Option<AuditResult>,
     source_ip: Option<String>,
     request_id: Option<String>,
-    after_time: Option<chrono::DateTime<chrono::Utc>>,
+    after_time: Option<Timestamp>,
     after_id: Option<record_store_core::AuditEventId>,
     #[serde(default = "default_audit_limit")]
     limit: usize,
@@ -32,7 +33,7 @@ pub(crate) const fn default_audit_limit() -> usize {
 #[derive(Serialize)]
 pub(crate) struct AuditEventsResponse {
     events: Vec<AuditEvent>,
-    next_time: Option<chrono::DateTime<chrono::Utc>>,
+    next_time: Option<Timestamp>,
     next_id: Option<record_store_core::AuditEventId>,
     /// Whether the server stopped scanning before reaching the end of the
     /// requested range.

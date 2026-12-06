@@ -8,9 +8,9 @@
 
 use std::path::Path;
 
-use chrono::{TimeZone, Utc};
 use record_store_audit::chain::Digest32;
 use record_store_audit::merkle;
+use record_store_core::{SignedDuration, Timestamp};
 use record_store_proof::bundle::{Checkpoint, HistoryRecord, key_id};
 use record_store_proof::{
     BUNDLE_FORMAT, BUNDLE_FORMAT_VERSION, BundleSigner, CheckStatus, History, HistoryUnavailable,
@@ -36,7 +36,7 @@ fn bundle_for(payload: &[u8], history: History) -> ProofBundle {
             version_id: "0191d0f4-0000-7000-8000-000000000001".into(),
             size: payload.len() as u64,
             content_type: Some("application/pdf".into()),
-            created_at: Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap(),
+            created_at: Timestamp::parse_rfc3339("2026-03-01T10:00:00Z").expect("fixture"),
         },
         payload: PayloadDigest {
             sha256: hex::encode(digest),
@@ -158,7 +158,7 @@ async fn editing_any_field_of_a_signed_bundle_breaks_its_signature() {
     edits.push((
         "created at",
         Box::new(|b: &mut ProofBundle| {
-            b.object.created_at += chrono::Duration::seconds(1);
+            b.object.created_at += SignedDuration::from_secs(1);
         }),
     ));
     edits.push((
@@ -298,8 +298,8 @@ fn history_over(
         .iter()
         .map(|&index| HistoryRecord {
             sequence: first_sequence + index as u64,
-            timestamp: Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap()
-                + chrono::Duration::minutes(index as i64),
+            timestamp: Timestamp::parse_rfc3339("2026-03-01T10:00:00Z").expect("fixture")
+                + SignedDuration::from_mins(index as i64),
             operation: "s3:PUT".into(),
             principal: "service_account:app".into(),
             result: "success".into(),

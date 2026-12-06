@@ -81,7 +81,7 @@ pub fn canonical_bytes(event: &AuditEvent) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&CANONICAL_VERSION.to_be_bytes());
     out.extend_from_slice(event.event_id.as_uuid().as_bytes());
-    out.extend_from_slice(&event.timestamp.timestamp_micros().to_be_bytes());
+    out.extend_from_slice(&event.timestamp.unix_micros().to_be_bytes());
     put_optional_str(&mut out, event.request_id.as_deref());
     put_str(&mut out, &event.principal);
     match event.credential_id {
@@ -111,8 +111,7 @@ pub fn canonical_bytes(event: &AuditEvent) -> Vec<u8> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use chrono::{DateTime, Utc};
-    use record_store_core::AuditEventId;
+    use record_store_core::{AuditEventId, SignedDuration, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -124,7 +123,7 @@ mod tests {
             event_id: AuditEventId::from_uuid(Uuid::from_u128(
                 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
             )),
-            timestamp: DateTime::<Utc>::from_timestamp_micros(1_772_000_000_000_000)
+            timestamp: Timestamp::from_unix_micros(1_772_000_000_000_000)
                 .expect("fixture timestamp"),
             request_id: Some("req-01".to_owned()),
             principal: "service_account:0f9c".to_owned(),
@@ -249,7 +248,7 @@ mod tests {
         assert_ne!(canonical_bytes(&event), base, "event_id");
 
         let mut event = golden_event();
-        event.timestamp += chrono::Duration::microseconds(1);
+        event.timestamp += SignedDuration::from_micros(1);
         assert_ne!(canonical_bytes(&event), base, "timestamp");
 
         let mut event = golden_event();

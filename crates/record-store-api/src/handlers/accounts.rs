@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
 };
 use record_store_auth::ServiceAccountInfo;
-use record_store_core::ServiceAccountId;
+use record_store_core::{ServiceAccountId, SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 use uuid::Uuid;
@@ -126,7 +126,7 @@ pub(crate) async fn set_service_account_status(
 
 #[derive(Deserialize)]
 pub(crate) struct RotateCredentialRequest {
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<Timestamp>,
 }
 
 pub(crate) async fn rotate_credential(
@@ -179,7 +179,7 @@ pub(crate) async fn issue_temporary_credential(
             "Temporary credential expiration is invalid",
         )
     })?;
-    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(seconds);
+    let expires_at = Timestamp::now() + SignedDuration::from_secs(seconds);
     let issued = state
         .credentials
         .rotate_credential(id, Some(expires_at))

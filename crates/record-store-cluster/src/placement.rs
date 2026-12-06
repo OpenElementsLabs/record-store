@@ -735,9 +735,8 @@ impl CapacityAwarePlacement {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use proptest::prelude::*;
-    use record_store_core::ClusterId;
+    use record_store_core::{ClusterId, Timestamp};
 
     use super::*;
     use crate::{
@@ -769,10 +768,10 @@ mod tests {
             },
             devices: Vec::new(),
             activity: NodeActivity::default(),
-            joined_at: Utc::now(),
-            started_at: Utc::now(),
-            last_heartbeat_at: Some(Utc::now()),
-            state_changed_at: Utc::now(),
+            joined_at: Timestamp::now(),
+            started_at: Timestamp::now(),
+            last_heartbeat_at: Some(Timestamp::now()),
+            state_changed_at: Timestamp::now(),
             state_reason: None,
         }
     }

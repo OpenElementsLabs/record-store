@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 axum.workspace = true
 base64.workspace = true
-chrono.workspace = true
 futures-util.workspace = true
 http.workspace = true
 hyper.workspace = true
@@ -39,6 +38,7 @@ uuid.workspace = true
 async-trait.workspace = true
 http-body-util.workspace = true
 openraft.workspace = true
+openraft-legacy.workspace = true
 record-store-rpc = { path = "../record-store-rpc" }
 serde_json.workspace = true
 tempfile.workspace = true

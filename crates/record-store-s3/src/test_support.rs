@@ -13,11 +13,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, Uri, header},
     response::Response,
 };
-use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use record_store_auth::{Authorizer, SigningCredentialProvider};
 use record_store_auth::{CredentialManager, SigningSecret};
-use record_store_core::OrganizationId;
+use record_store_core::{OrganizationId, Timestamp};
 use record_store_metadata::MetadataRepository;
 use record_store_metadata::RedbMetadataRepository;
 use record_store_service::{ObjectLockLimits, ServiceLimits, Services};
@@ -114,7 +113,7 @@ pub(crate) fn signed_request(
     extra_headers: &[(&str, &str)],
     access_key: &str,
     secret_key: &str,
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> HttpRequest<Body> {
     signed_request_leaving_unsigned(
         method,
@@ -147,11 +146,11 @@ pub(crate) fn signed_request_leaving_unsigned(
     unsigned: &[&str],
     access_key: &str,
     secret_key: &str,
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> HttpRequest<Body> {
     let uri: Uri = uri.parse().expect("request URI");
     let payload_hash = hex::encode(Sha256::digest(payload));
-    let timestamp = time.format("%Y%m%dT%H%M%SZ").to_string();
+    let timestamp = time.format("%Y%m%dT%H%M%SZ");
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, HeaderValue::from_static("localhost"));
     headers.insert(
@@ -180,7 +179,7 @@ pub(crate) fn signed_request_leaving_unsigned(
         .to_owned();
     let canonical = canonical_request(&method, &uri, &headers, &signed_headers, payload_hash)
         .expect("canonical request");
-    let date = time.format("%Y%m%d").to_string();
+    let date = time.format("%Y%m%d");
     let scope = format!("{date}/us-east-1/s3/aws4_request");
     let canonical_hash = hex::encode(Sha256::digest(canonical.as_bytes()));
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{canonical_hash}");
@@ -215,11 +214,11 @@ pub(crate) fn presigned_request(
     path: &str,
     access_key: &str,
     secret_key: &str,
-    time: DateTime<Utc>,
+    time: Timestamp,
     expires: i64,
 ) -> HttpRequest<Body> {
-    let date = time.format("%Y%m%d").to_string();
-    let timestamp = time.format("%Y%m%dT%H%M%SZ").to_string();
+    let date = time.format("%Y%m%d");
+    let timestamp = time.format("%Y%m%dT%H%M%SZ");
     let scope = format!("{date}/us-east-1/s3/aws4_request");
     let credential = format!("{access_key}/{scope}");
     let query = format!(
@@ -294,7 +293,7 @@ pub(crate) async fn send(
             headers,
             TEST_ACCESS_KEY,
             TEST_SECRET_KEY,
-            Utc::now(),
+            Timestamp::now(),
         ))
         .await
         .expect("router responds")

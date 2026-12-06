@@ -1,13 +1,5 @@
 //! Durable consensus log.
 //!
-//! The error type on these signatures is the consensus library's own, so its
-//! size is not ours to change; boxing it would break the trait contract.
-#![expect(
-    clippy::result_large_err,
-    reason = "the consensus storage trait fixes the error type"
-)]
-
-//!
 //! The log lives in its own database file, separate from the replicated state,
 //! because the two have different durability and compaction lifecycles. Every
 //! write is fsynced before it is reported as flushed: the consensus algorithm's
@@ -21,13 +13,13 @@ use std::{
 };
 
 use openraft::{
-    LogId, LogState, OptionalSend, RaftLogId, RaftLogReader, StorageError, StorageIOError, Vote,
-    storage::{LogFlushed, RaftLogStorage},
+    LogState, OptionalSend, RaftLogReader,
+    storage::{IOFlushed, RaftLogStorage},
 };
 use record_store_core::open_database;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use crate::types::{ConsensusEntry, MemberId, RecordStoreTypeConfig};
+use crate::types::{ConsensusEntry, ConsensusLogId, ConsensusVote, RecordStoreTypeConfig};
 
 pub(crate) const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("raft.entries.v1");
 pub(crate) const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft.state.v1");
@@ -94,22 +86,15 @@ impl RedbLogStore {
     fn read_state<T: serde::de::DeserializeOwned>(
         &self,
         key: &str,
-    ) -> Result<Option<T>, StorageError<MemberId>> {
-        let read = self
-            .database
-            .begin_read()
-            .map_err(|error| StorageIOError::read(&io(error)))?;
-        let table = read
-            .open_table(STATE)
-            .map_err(|error| StorageIOError::read(&io(error)))?;
+    ) -> Result<Option<T>, std::io::Error> {
+        let read = self.database.begin_read().map_err(io)?;
+        let table = read.open_table(STATE).map_err(io)?;
         let encoded = table
             .get(key)
-            .map_err(|error| StorageIOError::read(&io(error)))?
+            .map_err(io)?
             .map(|value| value.value().to_vec());
         match encoded {
-            Some(bytes) => Ok(Some(
-                serde_json::from_slice(&bytes).map_err(|error| StorageIOError::read(&io(error)))?,
-            )),
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(io)?)),
             None => Ok(None),
         }
     }
@@ -118,43 +103,25 @@ impl RedbLogStore {
         &self,
         key: &'static str,
         value: &T,
-    ) -> Result<(), StorageError<MemberId>> {
-        let encoded =
-            serde_json::to_vec(value).map_err(|error| StorageIOError::write(&io(error)))?;
-        let write = self
-            .database
-            .begin_write()
-            .map_err(|error| StorageIOError::write(&io(error)))?;
+    ) -> Result<(), std::io::Error> {
+        let encoded = serde_json::to_vec(value).map_err(io)?;
+        let write = self.database.begin_write().map_err(io)?;
         {
-            let mut table = write
-                .open_table(STATE)
-                .map_err(|error| StorageIOError::write(&io(error)))?;
-            table
-                .insert(key, encoded.as_slice())
-                .map_err(|error| StorageIOError::write(&io(error)))?;
+            let mut table = write.open_table(STATE).map_err(io)?;
+            table.insert(key, encoded.as_slice()).map_err(io)?;
         }
-        write
-            .commit()
-            .map_err(|error| StorageIOError::write(&io(error)))?;
+        write.commit().map_err(io)?;
         Ok(())
     }
 
-    fn last_entry(&self) -> Result<Option<LogId<MemberId>>, StorageError<MemberId>> {
-        let read = self
-            .database
-            .begin_read()
-            .map_err(|error| StorageIOError::read_logs(&io(error)))?;
-        let table = read
-            .open_table(ENTRIES)
-            .map_err(|error| StorageIOError::read_logs(&io(error)))?;
-        let last = table
-            .last()
-            .map_err(|error| StorageIOError::read_logs(&io(error)))?;
+    fn last_entry(&self) -> Result<Option<ConsensusLogId>, std::io::Error> {
+        let read = self.database.begin_read().map_err(io)?;
+        let table = read.open_table(ENTRIES).map_err(io)?;
+        let last = table.last().map_err(io)?;
         match last {
             Some((_, value)) => {
-                let entry: ConsensusEntry = serde_json::from_slice(value.value())
-                    .map_err(|error| StorageIOError::read_logs(&io(error)))?;
-                Ok(Some(*entry.get_log_id()))
+                let entry: ConsensusEntry = serde_json::from_slice(value.value()).map_err(io)?;
+                Ok(Some(entry.log_id))
             }
             None => Ok(None),
         }
@@ -169,7 +136,7 @@ impl RaftLogReader<RecordStoreTypeConfig> for RedbLogStore {
     async fn try_get_log_entries<RB>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<ConsensusEntry>, StorageError<MemberId>>
+    ) -> Result<Vec<ConsensusEntry>, std::io::Error>
     where
         RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
@@ -183,37 +150,31 @@ impl RaftLogReader<RecordStoreTypeConfig> for RedbLogStore {
             Bound::Excluded(index) => Some(index.saturating_sub(1)),
             Bound::Unbounded => None,
         };
-        let read = self
-            .database
-            .begin_read()
-            .map_err(|error| StorageIOError::read_logs(&io(error)))?;
-        let table = read
-            .open_table(ENTRIES)
-            .map_err(|error| StorageIOError::read_logs(&io(error)))?;
+        let read = self.database.begin_read().map_err(io)?;
+        let table = read.open_table(ENTRIES).map_err(io)?;
         let iterator = match end {
             Some(end) => table.range(start..=end),
             None => table.range(start..),
         }
-        .map_err(|error| StorageIOError::read_logs(&io(error)))?;
+        .map_err(io)?;
         let mut entries = Vec::new();
         for item in iterator {
-            let (_, value) = item.map_err(|error| StorageIOError::read_logs(&io(error)))?;
-            entries.push(
-                serde_json::from_slice(value.value())
-                    .map_err(|error| StorageIOError::read_logs(&io(error)))?,
-            );
+            let (_, value) = item.map_err(io)?;
+            entries.push(serde_json::from_slice(value.value()).map_err(io)?);
         }
         Ok(entries)
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<ConsensusVote>, std::io::Error> {
+        self.read_state(VOTE)
     }
 }
 
 impl RaftLogStorage<RecordStoreTypeConfig> for RedbLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(
-        &mut self,
-    ) -> Result<LogState<RecordStoreTypeConfig>, StorageError<MemberId>> {
-        let last_purged_log_id: Option<LogId<MemberId>> = self.read_state(LAST_PURGED)?;
+    async fn get_log_state(&mut self) -> Result<LogState<RecordStoreTypeConfig>, std::io::Error> {
+        let last_purged_log_id: Option<ConsensusLogId> = self.read_state(LAST_PURGED)?;
         let last_log_id = self.last_entry()?.or(last_purged_log_id);
         Ok(LogState {
             last_purged_log_id,
@@ -225,30 +186,26 @@ impl RaftLogStorage<RecordStoreTypeConfig> for RedbLogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<MemberId>) -> Result<(), StorageError<MemberId>> {
+    async fn save_vote(&mut self, vote: &ConsensusVote) -> Result<(), std::io::Error> {
         self.write_state(VOTE, vote)
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote<MemberId>>, StorageError<MemberId>> {
-        self.read_state(VOTE)
     }
 
     async fn save_committed(
         &mut self,
-        committed: Option<LogId<MemberId>>,
-    ) -> Result<(), StorageError<MemberId>> {
+        committed: Option<ConsensusLogId>,
+    ) -> Result<(), std::io::Error> {
         self.write_state(COMMITTED, &committed)
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<MemberId>>, StorageError<MemberId>> {
+    async fn read_committed(&mut self) -> Result<Option<ConsensusLogId>, std::io::Error> {
         Ok(self.read_state(COMMITTED)?.flatten())
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<RecordStoreTypeConfig>,
-    ) -> Result<(), StorageError<MemberId>>
+        callback: IOFlushed<RecordStoreTypeConfig>,
+    ) -> Result<(), std::io::Error>
     where
         I: IntoIterator<Item = ConsensusEntry> + OptionalSend,
         I::IntoIter: OptionalSend,
@@ -260,7 +217,7 @@ impl RaftLogStorage<RecordStoreTypeConfig> for RedbLogStore {
                 let index = entry.log_id.index;
                 serde_json::to_vec(&entry)
                     .map(|bytes| (index, bytes))
-                    .map_err(|error| StorageIOError::write_logs(&io(error)))
+                    .map_err(io)
             })
             .collect::<Result<_, _>>()?;
         let outcome = tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
@@ -276,32 +233,38 @@ impl RaftLogStorage<RecordStoreTypeConfig> for RedbLogStore {
             write.commit().map_err(io)
         })
         .await
-        .map_err(|error| StorageIOError::write_logs(&io(error)))?;
+        .map_err(io)?;
         let failed = outcome.is_err();
-        callback.log_io_completed(outcome);
+        callback.io_completed(outcome);
         if failed {
-            return Err(StorageIOError::write_logs(&io("log append failed")).into());
+            return Err(io("log append failed"));
         }
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<MemberId>) -> Result<(), StorageError<MemberId>> {
+    async fn truncate_after(
+        &mut self,
+        last_log_id: Option<ConsensusLogId>,
+    ) -> Result<(), std::io::Error> {
+        // Keeps `last_log_id` itself; with none, every entry goes.
+        let keep_through = last_log_id.map(|log_id| log_id.index);
         let database = Arc::clone(&self.database);
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
             let write = database.begin_write().map_err(io)?;
             {
                 let mut table = write.open_table(ENTRIES).map_err(io)?;
-                table.retain(|index, _| index < log_id.index).map_err(io)?;
+                table
+                    .retain(|index, _| keep_through.is_some_and(|last| index <= last))
+                    .map_err(io)?;
             }
             write.commit().map_err(io)
         })
         .await
-        .map_err(|error| StorageIOError::write_logs(&io(error)))?
-        .map_err(|error| StorageIOError::write_logs(&io(error)))?;
+        .map_err(io)??;
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<MemberId>) -> Result<(), StorageError<MemberId>> {
+    async fn purge(&mut self, log_id: ConsensusLogId) -> Result<(), std::io::Error> {
         self.write_state(LAST_PURGED, &Some(log_id))?;
         let database = Arc::clone(&self.database);
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
@@ -313,8 +276,7 @@ impl RaftLogStorage<RecordStoreTypeConfig> for RedbLogStore {
             write.commit().map_err(io)
         })
         .await
-        .map_err(|error| StorageIOError::write_logs(&io(error)))?
-        .map_err(|error| StorageIOError::write_logs(&io(error)))?;
+        .map_err(io)??;
         Ok(())
     }
 }

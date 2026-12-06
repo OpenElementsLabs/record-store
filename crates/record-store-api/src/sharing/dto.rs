@@ -16,8 +16,7 @@ use axum::{
     Json,
     extract::{Extension, State},
 };
-use chrono::{DateTime, Utc};
-use record_store_core::{EmbedLinkId, ShareLinkId, VersionId};
+use record_store_core::{EmbedLinkId, ShareLinkId, Timestamp, VersionId, time};
 use record_store_sharing::{
     CapabilityStatus, EmbedDisposition, EmbedLink, ShareLink, SharePermission,
 };
@@ -54,7 +53,7 @@ pub(crate) async fn sharing_settings(
     Ok(Json(SharingSettingsResponse {
         shares_enabled: policy.shares_enabled,
         embeds_enabled: policy.embeds_enabled,
-        maximum_lifetime_days: policy.maximum_lifetime.map(|lifetime| lifetime.num_days()),
+        maximum_lifetime_days: policy.maximum_lifetime.map(time::whole_days),
         require_expiration: policy.require_expiration,
         require_share_password: policy.require_share_password,
         maximum_access_count: policy.maximum_access_count,
@@ -94,16 +93,16 @@ pub(crate) struct ShareResponse {
     pub(crate) status: CapabilityStatus,
     pub(crate) password_protected: bool,
     pub(crate) created_by: String,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) expires_at: Option<DateTime<Utc>>,
-    pub(crate) revoked_at: Option<DateTime<Utc>>,
-    pub(crate) last_accessed_at: Option<DateTime<Utc>>,
+    pub(crate) created_at: Timestamp,
+    pub(crate) expires_at: Option<Timestamp>,
+    pub(crate) revoked_at: Option<Timestamp>,
+    pub(crate) last_accessed_at: Option<Timestamp>,
     pub(crate) access_count: u32,
     pub(crate) maximum_access_count: Option<u32>,
 }
 
 impl ShareResponse {
-    pub(crate) fn of(link: &ShareLink, now: DateTime<Utc>) -> Self {
+    pub(crate) fn of(link: &ShareLink, now: Timestamp) -> Self {
         Self {
             id: link.id,
             label: link.label.clone(),
@@ -139,16 +138,16 @@ pub(crate) struct EmbedResponse {
     pub(crate) disposition: EmbedDisposition,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) created_by: String,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: Option<DateTime<Utc>>,
-    pub(crate) expires_at: Option<DateTime<Utc>>,
-    pub(crate) revoked_at: Option<DateTime<Utc>>,
-    pub(crate) last_accessed_at: Option<DateTime<Utc>>,
+    pub(crate) created_at: Timestamp,
+    pub(crate) updated_at: Option<Timestamp>,
+    pub(crate) expires_at: Option<Timestamp>,
+    pub(crate) revoked_at: Option<Timestamp>,
+    pub(crate) last_accessed_at: Option<Timestamp>,
     pub(crate) access_count: u64,
 }
 
 impl EmbedResponse {
-    pub(crate) fn of(link: &EmbedLink, now: DateTime<Utc>) -> Self {
+    pub(crate) fn of(link: &EmbedLink, now: Timestamp) -> Self {
         Self {
             id: link.id,
             label: link.label.clone(),
@@ -211,7 +210,7 @@ pub(crate) struct CreateShareBody {
     #[serde(default = "default_permission")]
     pub(crate) permission: SharePermission,
     #[serde(default)]
-    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) expires_at: Option<Timestamp>,
     #[serde(default)]
     pub(crate) password: Option<String>,
     #[serde(default)]
@@ -228,7 +227,7 @@ pub(crate) struct CreateEmbedBody {
     #[serde(default)]
     pub(crate) version_id: Option<VersionId>,
     #[serde(default)]
-    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) expires_at: Option<Timestamp>,
     #[serde(default)]
     pub(crate) allowed_origins: Vec<String>,
     #[serde(default)]
@@ -254,7 +253,7 @@ pub(crate) struct PublicShareResponse {
     pub(crate) preview: Option<&'static str>,
     pub(crate) can_view: bool,
     pub(crate) can_download: bool,
-    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) expires_at: Option<Timestamp>,
     /// How much of a text object the viewer should read before saying so.
     pub(crate) preview_text_limit_bytes: u64,
 }

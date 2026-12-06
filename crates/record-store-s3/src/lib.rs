@@ -11,10 +11,9 @@ use axum::{
     middleware::{self},
     routing::{get, put},
 };
-use chrono::Duration;
 use record_store_audit::AuditRepository;
 use record_store_auth::{Authorizer, SigningCredentialProvider};
-use record_store_core::TrustedProxies;
+use record_store_core::{SignedDuration, TrustedProxies};
 use record_store_service::Services;
 
 mod auth;
@@ -55,7 +54,7 @@ pub struct S3State {
     pub(crate) authorizer: Option<Arc<dyn Authorizer>>,
     pub(crate) audit: Option<Arc<dyn AuditRepository>>,
     pub(crate) root_s3_enabled: bool,
-    pub(crate) allowed_clock_skew: Duration,
+    pub(crate) allowed_clock_skew: SignedDuration,
     pub(crate) maximum_presign_seconds: i64,
     pub(crate) maximum_header_bytes: usize,
     pub(crate) trusted_proxies: Arc<TrustedProxies>,
@@ -71,7 +70,7 @@ impl S3State {
             authorizer: None,
             audit: None,
             root_s3_enabled: true,
-            allowed_clock_skew: Duration::minutes(15),
+            allowed_clock_skew: SignedDuration::from_mins(15),
             maximum_presign_seconds: 604_800,
             maximum_header_bytes: 64 * 1024,
             trusted_proxies: Arc::new(TrustedProxies::default()),

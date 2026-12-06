@@ -5,7 +5,7 @@ use axum::{
     extract::{Extension, Path, State},
     http::StatusCode,
 };
-use record_store_core::{BucketName, ExpirationDays, LifecycleRule, LifecycleRuleId};
+use record_store_core::{BucketName, ExpirationDays, LifecycleRule, LifecycleRuleId, Timestamp};
 use serde::Deserialize;
 use tracing::error;
 
@@ -46,7 +46,7 @@ pub(crate) async fn create_lifecycle_rule(
         .head(&name)
         .await
         .map_err(|error| service_to_api_error(error, request_id.clone()))?;
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let rule = LifecycleRule {
         id: LifecycleRuleId::new(),
         bucket_id: bucket.id,
@@ -172,7 +172,7 @@ pub(crate) async fn update_lifecycle_rule(
         expiration: input.expiration,
         noncurrent_version_expiration: input.noncurrent_version_expiration,
         created_at: existing.created_at,
-        updated_at: chrono::Utc::now(),
+        updated_at: Timestamp::now(),
     };
     updated.validate().map_err(|_| {
         ApiError::bad_request(

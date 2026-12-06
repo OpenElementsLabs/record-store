@@ -17,7 +17,6 @@ use axum::{
     extract::{Extension, Path, State},
     http::StatusCode,
 };
-use chrono::Utc;
 use record_store_audit::AuditResult;
 use record_store_sharing::CreateEmbedRequest;
 
@@ -33,6 +32,7 @@ use crate::sharing::support::{
     embed_not_found, parse_embed_id, record_capability_audit, require_sharing, resolve_target,
     sharing_to_api_error, version_mode,
 };
+use record_store_core::Timestamp;
 
 pub(crate) async fn list_object_embeds(
     State(state): State<AppState>,
@@ -41,7 +41,7 @@ pub(crate) async fn list_object_embeds(
 ) -> Result<Json<Vec<EmbedResponse>>, ApiError> {
     let sharing = require_sharing(&state, &request_id)?;
     let (bucket_id, _, key) = resolve_target(&state, &bucket, &key, &request_id).await?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     sharing
         .service()
         .store()
@@ -70,7 +70,7 @@ pub(crate) async fn create_object_embed(
         resolve_target(&state, &bucket, &key, &request_id).await?;
     let version = version_mode(body.version_id);
     let metadata = read_metadata(&state, &bucket_name, &object_key, version, &request_id).await?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let issued = sharing
         .service()
         .create_embed(
@@ -134,7 +134,7 @@ pub(crate) async fn get_embed(
         .await
         .map_err(|error| sharing_to_api_error(&error, request_id.clone()))?
         .ok_or_else(|| embed_not_found(request_id))?;
-    Ok(Json(EmbedResponse::of(&link, Utc::now())))
+    Ok(Json(EmbedResponse::of(&link, Timestamp::now())))
 }
 
 pub(crate) async fn get_embed_url(
@@ -193,7 +193,7 @@ pub(crate) async fn update_embed(
             request_id,
         ));
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     let updated = sharing
         .service()
         .set_embed_origins(id, &body.allowed_origins, now)
@@ -228,7 +228,7 @@ pub(crate) async fn revoke_embed(
 ) -> Result<Json<EmbedResponse>, ApiError> {
     let sharing = require_sharing(&state, &request_id)?;
     let id = parse_embed_id(&id, &request_id)?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let link = sharing
         .service()
         .revoke_embed(id, now)
@@ -256,7 +256,7 @@ pub(crate) async fn delete_embed(
 ) -> Result<StatusCode, ApiError> {
     let sharing = require_sharing(&state, &request_id)?;
     let id = parse_embed_id(&id, &request_id)?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let link = sharing
         .service()
         .store()

@@ -11,9 +11,9 @@
 //! The format is specified in `docs/reference/proof-bundle.md`. That document
 //! is the contract; this module is one implementation of it.
 
-use chrono::{DateTime, Utc};
 use record_store_audit::chain::Digest32;
 use record_store_audit::merkle::InclusionPath;
+use record_store_core::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Identifies this document as a proof bundle to anything that reads it.
@@ -53,7 +53,7 @@ pub struct ObjectIdentity {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// The payload digest as recorded at write time.
@@ -121,7 +121,7 @@ pub struct HistoryRecord {
     /// Position of the record in the audit log.
     pub sequence: u64,
     /// When it was recorded.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// What happened, for example `s3:PUT`.
     pub operation: String,
     /// Who did it, by stable non-secret name.
@@ -169,7 +169,7 @@ pub struct AnchorReceipt {
     pub receipt: String,
     /// The time the anchor asserts, when it asserts one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asserted_at: Option<DateTime<Utc>>,
+    pub asserted_at: Option<Timestamp>,
 }
 
 /// The deployment that produced a bundle.
@@ -216,8 +216,8 @@ fn put_optional_str(out: &mut Vec<u8>, value: Option<&str>) {
     }
 }
 
-fn put_time(out: &mut Vec<u8>, value: DateTime<Utc>) {
-    out.extend_from_slice(&value.timestamp_micros().to_be_bytes());
+fn put_time(out: &mut Vec<u8>, value: Timestamp) {
+    out.extend_from_slice(&value.unix_micros().to_be_bytes());
 }
 
 impl ProofBundle {

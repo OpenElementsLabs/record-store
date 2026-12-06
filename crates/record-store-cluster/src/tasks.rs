@@ -7,8 +7,9 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use chrono::{DateTime, TimeDelta, Utc};
-use record_store_core::{ClusterOperationId, DeviceId, NodeId, ObjectId, ReplicaTaskId};
+use record_store_core::{
+    ClusterOperationId, DeviceId, NodeId, ObjectId, ReplicaTaskId, SignedDuration, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 /// Why a replica needs to move or be rebuilt.
@@ -169,26 +170,26 @@ pub enum ReplicaTaskState {
         /// Node executing the task.
         node_id: NodeId,
         /// When execution started.
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
         /// When the claim expires and the task returns to the queue.
-        lease_expires_at: DateTime<Utc>,
+        lease_expires_at: Timestamp,
     },
     /// Finished successfully.
     Completed {
         /// Completion time.
-        completed_at: DateTime<Utc>,
+        completed_at: Timestamp,
     },
     /// Exhausted its retry budget and parked for operator attention.
     Parked {
         /// Time the task was parked.
-        parked_at: DateTime<Utc>,
+        parked_at: Timestamp,
         /// Last failure message.
         reason: String,
     },
     /// Cancelled administratively or because it became unnecessary.
     Cancelled {
         /// Cancellation time.
-        cancelled_at: DateTime<Utc>,
+        cancelled_at: Timestamp,
         /// Operator-facing reason.
         reason: String,
     },
@@ -258,9 +259,9 @@ pub struct ReplicaTask {
     /// Most recent failure message.
     pub last_error: Option<String>,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last modification time.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl ReplicaTask {
@@ -271,7 +272,7 @@ impl ReplicaTask {
         kind: ReplicaTaskKind,
         priority: ReplicaTaskPriority,
         size: u64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         Self {
             id: ReplicaTaskId::new(),
@@ -333,14 +334,13 @@ impl ReplicaTask {
     /// The token is what makes the claim exclusive in practice rather than only
     /// in intent: it advances on every claim, so a worker holding an older token
     /// is refused even while it is still running.
-    pub fn claim(&mut self, node_id: NodeId, lease_seconds: u64, now: DateTime<Utc>) -> u64 {
-        let lease = TimeDelta::try_seconds(i64::try_from(lease_seconds).unwrap_or(600))
-            .unwrap_or_else(TimeDelta::zero);
+    pub fn claim(&mut self, node_id: NodeId, lease_seconds: u64, now: Timestamp) -> u64 {
+        let lease = SignedDuration::from_secs(i64::try_from(lease_seconds).unwrap_or(600));
         self.fence = self.fence.saturating_add(1);
         self.state = ReplicaTaskState::Running {
             node_id,
             started_at: now,
-            lease_expires_at: now + lease,
+            lease_expires_at: now.saturating_add(lease),
         };
         self.updated_at = now;
         self.fence
@@ -363,7 +363,7 @@ impl ReplicaTask {
 
     /// Returns whether a running lease has expired and must be reclaimed.
     #[must_use]
-    pub fn lease_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn lease_expired(&self, now: Timestamp) -> bool {
         matches!(
             &self.state,
             ReplicaTaskState::Running {
@@ -373,7 +373,7 @@ impl ReplicaTask {
     }
 
     /// Returns the task to the queue, for example after a lease expired.
-    pub fn requeue(&mut self, reason: Option<String>, now: DateTime<Utc>) {
+    pub fn requeue(&mut self, reason: Option<String>, now: Timestamp) {
         self.state = ReplicaTaskState::Queued;
         if reason.is_some() {
             self.last_error = reason;
@@ -382,7 +382,7 @@ impl ReplicaTask {
     }
 
     /// Records a failure, parking the task once the attempt budget is spent.
-    pub fn fail(&mut self, reason: String, maximum_attempts: u32, now: DateTime<Utc>) {
+    pub fn fail(&mut self, reason: String, maximum_attempts: u32, now: Timestamp) {
         self.attempts = self.attempts.saturating_add(1);
         self.last_error = Some(reason.clone());
         self.updated_at = now;
@@ -397,13 +397,13 @@ impl ReplicaTask {
     }
 
     /// Marks the task completed.
-    pub fn complete(&mut self, now: DateTime<Utc>) {
+    pub fn complete(&mut self, now: Timestamp) {
         self.state = ReplicaTaskState::Completed { completed_at: now };
         self.updated_at = now;
     }
 
     /// Cancels the task.
-    pub fn cancel(&mut self, reason: String, now: DateTime<Utc>) {
+    pub fn cancel(&mut self, reason: String, now: Timestamp) {
         self.state = ReplicaTaskState::Cancelled {
             cancelled_at: now,
             reason,
@@ -506,11 +506,11 @@ pub struct ClusterOperation {
     /// Progress counters.
     pub progress: OperationProgress,
     /// Time the operation started.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// Last progress update.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Completion time.
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     /// Operator-facing message.
     pub message: Option<String>,
 }
@@ -518,11 +518,7 @@ pub struct ClusterOperation {
 impl ClusterOperation {
     /// Creates a planning operation.
     #[must_use]
-    pub fn planning(
-        kind: ClusterOperationKind,
-        node_id: Option<NodeId>,
-        now: DateTime<Utc>,
-    ) -> Self {
+    pub fn planning(kind: ClusterOperationKind, node_id: Option<NodeId>, now: Timestamp) -> Self {
         Self {
             id: ClusterOperationId::new(),
             kind,
@@ -557,6 +553,7 @@ pub struct OperationProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use record_store_core::{SignedDuration, Timestamp};
 
     /// A failed device and a draining one are different events, and the queue
     /// has to say which. Reading a repair queue that called both "drain" gives
@@ -619,7 +616,7 @@ mod tests {
 
     #[test]
     fn leases_expire_and_return_work_to_the_queue() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut task = ReplicaTask::queued(
             ObjectId::new(),
             ReplicaTaskKind::Repair,
@@ -630,14 +627,14 @@ mod tests {
         let node = NodeId::new();
         task.claim(node, 60, now);
         assert!(!task.lease_expired(now));
-        assert!(task.lease_expired(now + TimeDelta::try_seconds(61).expect("delta")));
+        assert!(task.lease_expired(now + SignedDuration::from_secs(61)));
         task.requeue(Some("lease expired".into()), now);
         assert_eq!(task.state, ReplicaTaskState::Queued);
     }
 
     #[test]
     fn tasks_park_after_exhausting_attempts() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut task = ReplicaTask::queued(
             ObjectId::new(),
             ReplicaTaskKind::Repair,

@@ -1,12 +1,11 @@
 //! Shared fixtures for placement and topology tests.
 
-use chrono::{DateTime, Utc};
 use record_store_cluster::{
     ClusterConfig, ClusterTopology, DeviceRecord, FailureDomain, NodeCapacity, NodeRecord,
     NodeRegistration, NodeState, NodeVersions, PayloadPlacement, Replica, ReplicaState,
     StorageClass,
 };
-use record_store_core::{Checksum, ClusterId, NodeId, ObjectId};
+use record_store_core::{Checksum, ClusterId, NodeId, ObjectId, Timestamp};
 
 /// Builds a replica record in the requested state.
 pub(crate) fn replica(node_id: NodeId, state: ReplicaState) -> Replica {
@@ -63,8 +62,8 @@ pub(crate) fn topology(nodes: Vec<NodeRecord>) -> ClusterTopology {
 }
 
 /// A fixed instant, so fixtures never depend on wall-clock ordering.
-pub(crate) fn timestamp() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp")
+pub(crate) fn timestamp() -> Timestamp {
+    Timestamp::from_unix_seconds(1_700_000_000).expect("valid timestamp")
 }
 
 /// Builds a movement task between two nodes.

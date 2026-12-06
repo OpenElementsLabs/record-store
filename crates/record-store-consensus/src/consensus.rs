@@ -13,14 +13,17 @@ use std::{
 
 use async_trait::async_trait;
 use openraft::{
-    Config, Raft, RaftMetrics, RaftNetworkFactory, ServerState,
+    Config, Raft, RaftMetrics, RaftNetworkFactory, ReadPolicy, ServerState,
+    async_runtime::WatchReceiver,
     error::{
-        CheckIsLeaderError, ClientWriteError, Fatal, ForwardToLeader, InitializeError, RaftError,
+        ClientWriteError, Fatal, ForwardReason, ForwardToLeader, InitializeError,
+        LinearizableReadError, RaftError,
     },
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
+    network::NetSnapshot,
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use record_store_cluster::{ClusterHealth, QuorumStatus};
 use thiserror::Error;
@@ -30,8 +33,11 @@ use crate::{
     command::{ClusterWrite, ClusterWriteResponse, CommandRejection, RejectionKind},
     log_store::{LogStoreError, RedbLogStore},
     state_machine::{ReplicatedState, StateMachineError, StateMachineStore},
-    types::{MemberId, MemberNode, RecordStoreTypeConfig},
+    types::{MemberId, MemberNode, RecordStoreTypeConfig, SnapshotData},
 };
+
+/// How a proposal fails.
+type WriteFailure = RaftError<RecordStoreTypeConfig, ClientWriteError<RecordStoreTypeConfig>>;
 
 /// Failures raised by the consensus boundary.
 #[derive(Debug, Error)]
@@ -271,7 +277,7 @@ pub struct MetadataQuorum {
 
 /// The metadata consensus boundary used by the rest of Record Store.
 pub struct MetadataConsensus {
-    raft: Raft<RecordStoreTypeConfig>,
+    raft: Raft<RecordStoreTypeConfig, StateMachineStore>,
     state: Arc<ReplicatedState>,
     settings: ConsensusSettings,
     forwarder: Arc<tokio::sync::RwLock<Option<Arc<dyn LeaderForwarder>>>>,
@@ -288,6 +294,7 @@ impl MetadataConsensus {
     ) -> Result<Arc<Self>, ConsensusError>
     where
         N: RaftNetworkFactory<RecordStoreTypeConfig>,
+        N::Network: NetSnapshot<RecordStoreTypeConfig, SnapshotData = SnapshotData>,
     {
         settings.validate()?;
         let config = Arc::new(settings.raft_config()?);
@@ -375,7 +382,10 @@ impl MetadataConsensus {
         voter: bool,
     ) -> Result<(), ConsensusError> {
         let node = MemberNode { addr: address };
-        match self.raft.add_learner(member_id, node, true).await {
+        match self
+            .admitted(|| self.raft.add_learner(member_id, node.clone(), true))
+            .await
+        {
             Ok(_) => {}
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
                 return Err(Self::forward_error(&forward));
@@ -429,11 +439,12 @@ impl MetadataConsensus {
             }
         })?;
         match self
-            .raft
-            .change_membership(
-                openraft::ChangeMembers::RemoveNodes([member_id].into_iter().collect()),
-                false,
-            )
+            .admitted(|| {
+                self.raft.change_membership(
+                    openraft::ChangeMembers::RemoveNodes([member_id].into_iter().collect()),
+                    false,
+                )
+            })
             .await
         {
             Ok(_) => Ok(()),
@@ -450,7 +461,10 @@ impl MetadataConsensus {
 
     async fn set_voters(&self, voters: Vec<MemberId>) -> Result<(), ConsensusError> {
         let voters: std::collections::BTreeSet<_> = voters.into_iter().collect();
-        match self.raft.change_membership(voters, true).await {
+        match self
+            .admitted(|| self.raft.change_membership(voters.clone(), true))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
                 Err(Self::forward_error(&forward))
@@ -463,7 +477,7 @@ impl MetadataConsensus {
     }
 
     async fn voter_ids(&self) -> Result<Vec<MemberId>, ConsensusError> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         Ok(metrics.membership_config.membership().voter_ids().collect())
     }
 
@@ -472,7 +486,10 @@ impl MetadataConsensus {
         &self,
         command: ClusterWrite,
     ) -> Result<ClusterWriteResponse, ConsensusError> {
-        match self.raft.client_write(command.clone()).await {
+        match self
+            .admitted(|| self.raft.client_write(command.clone()))
+            .await
+        {
             Ok(response) => Ok(response.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
                 self.forward_write(&forward, &command).await
@@ -480,6 +497,7 @@ impl MetadataConsensus {
             Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(error))) => {
                 Err(ConsensusError::Configuration(error.to_string()))
             }
+            Err(RaftError::APIError(error)) => Err(Self::unsettled_write(&error)),
             Err(RaftError::Fatal(fatal)) => Err(Self::fatal_error(&fatal)),
         }
     }
@@ -500,7 +518,10 @@ impl MetadataConsensus {
         &self,
         command: ClusterWrite,
     ) -> Result<ClusterWriteResponse, ConsensusError> {
-        match self.raft.client_write(command).await {
+        match self
+            .admitted(|| self.raft.client_write(command.clone()))
+            .await
+        {
             Ok(response) => Ok(response.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
                 Err(Self::forward_error(&forward))
@@ -508,6 +529,7 @@ impl MetadataConsensus {
             Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(error))) => {
                 Err(ConsensusError::Configuration(error.to_string()))
             }
+            Err(RaftError::APIError(error)) => Err(Self::unsettled_write(&error)),
             Err(RaftError::Fatal(fatal)) => Err(Self::fatal_error(&fatal)),
         }
     }
@@ -519,12 +541,12 @@ impl MetadataConsensus {
     /// position to wait for, which is a read-index barrier rather than a
     /// weakened consistency level.
     pub async fn ensure_read_consistency(&self) -> Result<(), ConsensusError> {
-        match self.raft.ensure_linearizable().await {
+        match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
             Ok(_) => Ok(()),
-            Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward))) => {
+            Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(forward))) => {
                 self.forward_read_barrier(&forward).await
             }
-            Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(error))) => {
+            Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(error))) => {
                 Err(ConsensusError::QuorumUnavailable(error.to_string()))
             }
             Err(RaftError::Fatal(fatal)) => Err(Self::fatal_error(&fatal)),
@@ -535,12 +557,12 @@ impl MetadataConsensus {
     ///
     /// This is the leader-side half of the read barrier.
     pub async fn read_barrier_index(&self) -> Result<Option<u64>, ConsensusError> {
-        match self.raft.ensure_linearizable().await {
-            Ok(log_id) => Ok(log_id.map(|log_id| log_id.index)),
-            Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward))) => {
+        match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+            Ok(read_log_id) => Ok(Some(read_log_id.index())),
+            Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(forward))) => {
                 Err(Self::forward_error(&forward))
             }
-            Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(error))) => {
+            Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(error))) => {
                 Err(ConsensusError::QuorumUnavailable(error.to_string()))
             }
             Err(RaftError::Fatal(fatal)) => Err(Self::fatal_error(&fatal)),
@@ -549,7 +571,7 @@ impl MetadataConsensus {
 
     async fn forward_write(
         &self,
-        forward: &ForwardToLeader<MemberId, MemberNode>,
+        forward: &ForwardToLeader<RecordStoreTypeConfig>,
         command: &ClusterWrite,
     ) -> Result<ClusterWriteResponse, ConsensusError> {
         let (leader, address) = Self::leader_address(forward)?;
@@ -567,7 +589,7 @@ impl MetadataConsensus {
 
     async fn forward_read_barrier(
         &self,
-        forward: &ForwardToLeader<MemberId, MemberNode>,
+        forward: &ForwardToLeader<RecordStoreTypeConfig>,
     ) -> Result<(), ConsensusError> {
         let (leader, address) = Self::leader_address(forward)?;
         let forwarder = self.forwarder.read().await.clone();
@@ -586,22 +608,70 @@ impl MetadataConsensus {
     }
 
     fn leader_address(
-        forward: &ForwardToLeader<MemberId, MemberNode>,
+        forward: &ForwardToLeader<RecordStoreTypeConfig>,
     ) -> Result<(MemberId, String), ConsensusError> {
         match (forward.leader_id, forward.leader_node.as_ref()) {
+            // This member leads but no quorum has acknowledged it recently, as
+            // right after an election. It is not a redirect: there is nobody
+            // else to send the request to.
+            _ if forward.reason == ForwardReason::LeaseExpired => {
+                Err(ConsensusError::QuorumUnavailable(
+                    "this member leads but no quorum has acknowledged it yet".into(),
+                ))
+            }
             (Some(leader), Some(node)) => Ok((leader, node.addr.clone())),
             _ => Err(ConsensusError::NoLeader),
         }
     }
 
-    fn forward_error(forward: &ForwardToLeader<MemberId, MemberNode>) -> ConsensusError {
+    fn forward_error(forward: &ForwardToLeader<RecordStoreTypeConfig>) -> ConsensusError {
         match Self::leader_address(forward) {
             Ok((leader, address)) => ConsensusError::NotLeader { leader, address },
             Err(error) => error,
         }
     }
 
-    fn fatal_error(fatal: &Fatal<MemberId>) -> ConsensusError {
+    /// Runs a proposal, retrying it here while this member's leader lease is
+    /// not yet established.
+    ///
+    /// A new leader refuses proposals until a quorum has acknowledged it, which
+    /// takes about one heartbeat after an election. The refusal comes before the
+    /// entry is appended, so retrying cannot commit anything twice. The wait is
+    /// bounded by the operation timeout; after that the refusal is returned.
+    async fn admitted<T, F, Fut>(&self, mut propose: F) -> Result<T, WriteFailure>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, WriteFailure>>,
+    {
+        let deadline = tokio::time::Instant::now() + self.settings.operation_timeout;
+        let pause = Duration::from_millis(self.settings.heartbeat_interval_millis);
+        loop {
+            match propose().await {
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward)))
+                    if forward.reason == ForwardReason::LeaseExpired
+                        && tokio::time::Instant::now() + pause < deadline =>
+                {
+                    tokio::time::sleep(pause).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Maps the write outcomes that leave the commit status unknown.
+    ///
+    /// A discarded entry may still have committed through another leader, so
+    /// this is never reported as a definite failure.
+    fn unsettled_write(error: &ClientWriteError<RecordStoreTypeConfig>) -> ConsensusError {
+        match error {
+            ClientWriteError::LogEntryDiscarded(_) => {
+                ConsensusError::QuorumUnavailable(error.to_string())
+            }
+            _ => ConsensusError::Internal(error.to_string()),
+        }
+    }
+
+    fn fatal_error(fatal: &Fatal<RecordStoreTypeConfig>) -> ConsensusError {
         ConsensusError::Stopped(fatal.to_string())
     }
 
@@ -614,7 +684,7 @@ impl MetadataConsensus {
     /// coordinator would keep committing decisions the current one is also
     /// making. Capturing the term makes that detectable.
     pub async fn leadership_term(&self) -> Option<u64> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         (metrics.state == ServerState::Leader && metrics.current_leader == Some(metrics.id))
             .then_some(metrics.current_term)
     }
@@ -633,7 +703,10 @@ impl MetadataConsensus {
         if self.leadership_term().await != Some(term) {
             return Err(ConsensusError::NoLeader);
         }
-        match self.raft.client_write(command).await {
+        match self
+            .admitted(|| self.raft.client_write(command.clone()))
+            .await
+        {
             Ok(response) => Ok(response.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
                 Err(ConsensusError::NoLeader)
@@ -641,19 +714,20 @@ impl MetadataConsensus {
             Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(error))) => {
                 Err(ConsensusError::Configuration(error.to_string()))
             }
+            Err(RaftError::APIError(error)) => Err(Self::unsettled_write(&error)),
             Err(RaftError::Fatal(fatal)) => Err(Self::fatal_error(&fatal)),
         }
     }
 
     /// Returns whether this member is currently the leader.
     pub async fn is_leader(&self) -> bool {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         metrics.state == ServerState::Leader && metrics.current_leader == Some(self.member_id())
     }
 
     /// Returns the current leader's member identifier and address.
     pub async fn current_leader(&self) -> Option<(MemberId, String)> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         let leader = metrics.current_leader?;
         let address = metrics
             .membership_config
@@ -669,7 +743,7 @@ impl MetadataConsensus {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut metrics = self.raft.metrics();
         loop {
-            if let Some(leader) = metrics.borrow().current_leader {
+            if let Some(leader) = metrics.borrow_watched().current_leader {
                 return Ok(leader);
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -687,7 +761,8 @@ impl MetadataConsensus {
 
     /// Returns the current quorum and leadership view.
     pub async fn quorum(&self) -> MetadataQuorum {
-        let metrics: RaftMetrics<MemberId, MemberNode> = self.raft.metrics().borrow().clone();
+        let metrics: RaftMetrics<RecordStoreTypeConfig> =
+            self.raft.metrics().borrow_watched().clone();
         let membership = metrics.membership_config.membership();
         let voters: Vec<MemberId> = membership.voter_ids().collect();
         let replication = metrics.replication.clone().unwrap_or_default();
@@ -751,18 +826,19 @@ impl MetadataConsensus {
     pub async fn handle_append_entries(
         &self,
         request: AppendEntriesRequest<RecordStoreTypeConfig>,
-    ) -> Result<AppendEntriesResponse<MemberId>, ConsensusError> {
+    ) -> Result<AppendEntriesResponse<RecordStoreTypeConfig>, ConsensusError> {
         self.raft
             .append_entries(request)
             .await
+            .map(AppendEntriesResponse::from)
             .map_err(|error| ConsensusError::Internal(error.to_string()))
     }
 
     /// Handles a vote request received over internal RPC.
     pub async fn handle_vote(
         &self,
-        request: VoteRequest<MemberId>,
-    ) -> Result<VoteResponse<MemberId>, ConsensusError> {
+        request: VoteRequest<RecordStoreTypeConfig>,
+    ) -> Result<VoteResponse<RecordStoreTypeConfig>, ConsensusError> {
         self.raft
             .vote(request)
             .await
@@ -773,9 +849,8 @@ impl MetadataConsensus {
     pub async fn handle_install_snapshot(
         &self,
         request: InstallSnapshotRequest<RecordStoreTypeConfig>,
-    ) -> Result<InstallSnapshotResponse<MemberId>, ConsensusError> {
-        self.raft
-            .install_snapshot(request)
+    ) -> Result<InstallSnapshotResponse<RecordStoreTypeConfig>, ConsensusError> {
+        ChunkedSnapshotReceiver::install_snapshot(&self.raft, request)
             .await
             .map_err(|error| ConsensusError::Internal(error.to_string()))
     }

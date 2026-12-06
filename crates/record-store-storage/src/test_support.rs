@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, ObjectKey, OrganizationId, VersioningState,
-    WriteOrigin,
+    Bucket, BucketId, BucketName, BucketQuota, ObjectKey, OrganizationId, Timestamp,
+    VersioningState, WriteOrigin,
 };
 use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
 use tempfile::TempDir;
@@ -54,7 +53,7 @@ pub(crate) fn bucket(name: &str) -> Bucket {
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new(name).expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,

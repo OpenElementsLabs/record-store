@@ -9,18 +9,21 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use openraft::{
-    RaftNetwork, RaftNetworkFactory,
-    error::{InstallSnapshotError, NetworkError, RPCError, RaftError, Unreachable},
+    RaftNetworkFactory,
+    error::{NetworkError, RPCError, RaftError, Unreachable},
     network::RPCOption,
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+};
+use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
 use record_store_consensus::{
     ClusterWrite, ClusterWriteResponse, ConsensusError, LeaderForwarder, MemberId, MemberNode,
-    RecordStoreTypeConfig,
+    RecordStoreTypeConfig, SnapshotData,
 };
+
+type Config = RecordStoreTypeConfig;
 use record_store_protocol::consensus_v1::{
     ConsensusEnvelope, ForwardWriteRequest, ReadBarrierRequest,
 };
@@ -86,19 +89,16 @@ impl ConsensusConnection {
     }
 }
 
-fn unreachable<E: std::error::Error + 'static>(
-    error: E,
-) -> RPCError<MemberId, MemberNode, RaftError<MemberId>> {
+fn unreachable<E: std::error::Error + 'static>(error: E) -> RPCError<Config, RaftError<Config>> {
     RPCError::Unreachable(Unreachable::new(&error))
 }
 
-impl RaftNetwork<RecordStoreTypeConfig> for ConsensusConnection {
+impl RaftNetwork<Config> for ConsensusConnection {
     async fn append_entries(
         &mut self,
-        request: AppendEntriesRequest<RecordStoreTypeConfig>,
+        request: AppendEntriesRequest<Config>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>>
-    {
+    ) -> Result<AppendEntriesResponse<Config>, RPCError<Config, RaftError<Config>>> {
         self.call(ConsensusCall::AppendEntries, &request)
             .await
             .map_err(|reason| unreachable(std::io::Error::other(reason)))
@@ -106,9 +106,9 @@ impl RaftNetwork<RecordStoreTypeConfig> for ConsensusConnection {
 
     async fn vote(
         &mut self,
-        request: VoteRequest<MemberId>,
+        request: VoteRequest<Config>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>> {
+    ) -> Result<VoteResponse<Config>, RPCError<Config, RaftError<Config>>> {
         self.call(ConsensusCall::Vote, &request)
             .await
             .map_err(|reason| unreachable(std::io::Error::other(reason)))
@@ -116,11 +116,11 @@ impl RaftNetwork<RecordStoreTypeConfig> for ConsensusConnection {
 
     async fn install_snapshot(
         &mut self,
-        request: InstallSnapshotRequest<RecordStoreTypeConfig>,
+        request: InstallSnapshotRequest<Config>,
         _option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<MemberId>,
-        RPCError<MemberId, MemberNode, RaftError<MemberId, InstallSnapshotError>>,
+        InstallSnapshotResponse<Config>,
+        RPCError<Config, RaftError<Config, InstallSnapshotError>>,
     > {
         self.call(ConsensusCall::InstallSnapshot, &request)
             .await
@@ -128,8 +128,10 @@ impl RaftNetwork<RecordStoreTypeConfig> for ConsensusConnection {
     }
 }
 
-impl RaftNetworkFactory<RecordStoreTypeConfig> for ConsensusNetwork {
-    type Network = ConsensusConnection;
+impl RaftNetworkFactory<Config> for ConsensusNetwork {
+    /// The v1 transport, adapted: snapshots still travel in chunks, so the
+    /// messages on the wire keep the shape they had before.
+    type Network = Adapter<Config, ConsensusConnection, SnapshotData>;
 
     async fn new_client(&mut self, target: MemberId, node: &MemberNode) -> Self::Network {
         debug!(target, address = %node.addr, "creating consensus connection");
@@ -137,6 +139,7 @@ impl RaftNetworkFactory<RecordStoreTypeConfig> for ConsensusNetwork {
             pool: Arc::clone(&self.pool),
             address: node.addr.clone(),
         }
+        .into_v2()
     }
 }
 
