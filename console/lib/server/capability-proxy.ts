@@ -131,8 +131,9 @@ export async function forwardCapabilityRequest(
   }
 
   // The body is streamed rather than buffered, so a multi-gigabyte object costs
-  // this process a socket rather than its memory — and so `content-length` stays
-  // true, which is what keeps a range response a range response.
+  // this process a socket rather than its memory. Next.js sends a streamed body
+  // chunked and drops the upstream `content-length` (GHSA-pc58-hwjq-p385);
+  // `content-range` still carries the range, which is what lets a client seek.
   return new Response(upstream.body, {
     status: upstream.status,
     headers: responseHeaders,
