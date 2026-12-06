@@ -11,15 +11,16 @@
 //! source is platform specific.
 //!
 //! Reading the mount table and measuring a mount are blocking system calls, and
-//! `statvfs` on an unreachable network share can hang indefinitely. None of it
-//! runs on a runtime worker: every probe runs on the blocking pool, under a
-//! shared concurrency limit and a per-probe deadline. A mount whose probe misses
-//! its deadline is reported as unavailable rather than waited for.
+//! `statvfs` on an unreachable network share can hang indefinitely. Both run on
+//! the blocking pool with a deadline, never on a runtime worker. Mount probes
+//! also share a concurrency limit, and a mount is never probed again while an
+//! earlier probe of it is still blocked.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -123,8 +124,7 @@ fn kind_for(rotational: Option<bool>) -> DeviceKind {
 /// `excluded` are paths already in use — the node's data directory and its
 /// declared devices — so discovery never suggests something already registered.
 /// The result is sorted by mount point and holds each mount point once.
-#[must_use]
-pub fn select(mounts: &[MountEntry], excluded: &[PathBuf]) -> Vec<MountEntry> {
+pub(crate) fn select(mounts: &[MountEntry], excluded: &[PathBuf]) -> Vec<MountEntry> {
     let excluded: BTreeSet<&Path> = excluded.iter().map(PathBuf::as_path).collect();
     let mut seen = BTreeSet::new();
     let mut selected: Vec<MountEntry> = mounts
@@ -140,32 +140,36 @@ pub fn select(mounts: &[MountEntry], excluded: &[PathBuf]) -> Vec<MountEntry> {
 
 /// What probing one mount reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Measurement {
-    /// Total bytes of the filesystem.
-    pub total_bytes: u64,
-    /// Bytes currently available to Record Store.
-    pub available_bytes: u64,
-    /// Whether the backing device is rotational, when the platform says so.
-    pub rotational: Option<bool>,
+pub(crate) struct Measurement {
+    pub(crate) total_bytes: u64,
+    pub(crate) available_bytes: u64,
+    pub(crate) rotational: Option<bool>,
 }
 
-/// Describes one selected mount.
-///
-/// `measurement` is `None` when the mount could not be probed in time; the
-/// device is then reported as unavailable with no capacity, rather than with
-/// numbers nobody read.
-#[must_use]
-pub fn describe(entry: &MountEntry, measurement: Option<Measurement>) -> DiscoveredDevice {
-    let (total, available, rotational, health) = match measurement {
-        // Nothing has inspected this hardware's health, and reporting
-        // `Healthy` would be a reading nobody took.
-        Some(measured) => (
+/// The result of trying to probe one mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    Measured(Measurement),
+    /// The mount failed or did not answer in time.
+    Unreachable,
+    /// Nobody looked at the mount: no probe slot was free, or another request
+    /// is still probing it.
+    NotProbed,
+}
+
+/// Describes one selected mount from the outcome of probing it.
+pub(crate) fn describe(entry: &MountEntry, outcome: ProbeOutcome) -> DiscoveredDevice {
+    let (total, available, rotational, health) = match outcome {
+        // Nothing inspects hardware health, so a successful measurement is still
+        // `Unknown`, not `Healthy`.
+        ProbeOutcome::Measured(measured) => (
             measured.total_bytes,
             measured.available_bytes,
             measured.rotational,
             DeviceHealth::Unknown,
         ),
-        None => (0, 0, None, DeviceHealth::Unavailable),
+        ProbeOutcome::Unreachable => (0, 0, None, DeviceHealth::Unavailable),
+        ProbeOutcome::NotProbed => (0, 0, None, DeviceHealth::Unknown),
     };
     DiscoveredDevice {
         current_path: entry.mount_point.clone(),
@@ -190,121 +194,83 @@ pub fn describe(entry: &MountEntry, measurement: Option<Measurement>) -> Discove
     }
 }
 
-/// Filters mount entries down to devices worth proposing, measuring each one.
-///
-/// A synchronous composition of [`select`] and [`describe`]; `measure` and
-/// `rotational` are called inline, so this must not be used on a runtime
-/// worker with probes that can block.
-#[must_use]
-pub fn candidates(
-    mounts: &[MountEntry],
-    excluded: &[PathBuf],
-    measure: &dyn Fn(&Path) -> (u64, u64),
-    rotational: &dyn Fn(&str) -> Option<bool>,
-) -> Vec<DiscoveredDevice> {
-    select(mounts, excluded)
-        .iter()
-        .map(|entry| {
-            let (total_bytes, available_bytes) = measure(&entry.mount_point);
-            describe(
-                entry,
-                Some(Measurement {
-                    total_bytes,
-                    available_bytes,
-                    rotational: rotational(&entry.source),
-                }),
-            )
-        })
-        .collect()
-}
-
-/// The blocking platform calls discovery depends on.
-///
-/// Both methods may block for as long as the kernel does; callers run them on
-/// the blocking pool, never on a runtime worker.
-pub trait MountProbe: Send + Sync + 'static {
-    /// Reads the mount table.
+/// The platform calls discovery depends on. Both may block, so they only ever
+/// run on the blocking pool.
+pub(crate) trait MountProbe: Send + Sync + 'static {
     fn read_mounts(&self) -> Result<Vec<MountEntry>, DeviceDiscoveryError>;
 
-    /// Measures one mount. A failed measurement reports zero bytes.
-    fn measure(&self, entry: &MountEntry) -> Measurement;
+    /// Measures one mount, or `None` if the filesystem reported an error.
+    fn measure(&self, entry: &MountEntry) -> Option<Measurement>;
 }
 
 /// The probe backed by the running system.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemProbe;
+pub(crate) struct SystemProbe;
 
 impl MountProbe for SystemProbe {
     fn read_mounts(&self) -> Result<Vec<MountEntry>, DeviceDiscoveryError> {
         read_mounts()
     }
 
-    fn measure(&self, entry: &MountEntry) -> Measurement {
-        Measurement {
-            total_bytes: fs2::total_space(&entry.mount_point).unwrap_or_default(),
-            available_bytes: fs2::available_space(&entry.mount_point).unwrap_or_default(),
+    fn measure(&self, entry: &MountEntry) -> Option<Measurement> {
+        let stats = fs2::statvfs(&entry.mount_point).ok()?;
+        Some(Measurement {
+            total_bytes: stats.total_space(),
+            available_bytes: stats.available_space(),
             rotational: rotational_hint(&entry.source),
-        }
+        })
     }
 }
 
-/// How many discovery probes may occupy blocking threads at once, across all
-/// discovery requests.
-pub const DEFAULT_PROBE_LIMIT: usize = 4;
+/// How many mount probes may occupy blocking threads at once.
+pub(crate) const DEFAULT_PROBE_LIMIT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// How long one probe, including waiting for a free slot, may take.
-pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Why a probe produced no answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeFailure {
-    /// Every slot stayed occupied until the deadline.
-    Saturated,
-    /// The probe was started but did not finish by the deadline.
-    TimedOut,
-    /// The probe panicked.
-    Panicked,
+/// Marks a mount as being probed until dropped.
+///
+/// The guard moves into the blocking closure, so the mark is cleared only when
+/// the system call actually returns: a mount that never answers is probed by at
+/// most one thread, however many requests ask about it.
+struct InFlight {
+    probes: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    path: PathBuf,
 }
 
-/// Runs one blocking probe on the blocking pool, bounded by `permits` and by
-/// `timeout`.
-///
-/// The permit moves into the blocking closure and is released only when the
-/// blocking call actually returns. A probe abandoned at its deadline keeps its
-/// thread — Rust cannot cancel a blocked system call — so it keeps its permit
-/// too; that is what bounds the threads hung mounts can pin.
-async fn run_probe<T, F>(
-    permits: Arc<Semaphore>,
-    timeout: Duration,
-    work: F,
-) -> Result<T, ProbeFailure>
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        lock(&self.probes).remove(&self.path);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `work` on the blocking pool and waits for it until `deadline`.
+async fn run_blocking<T, F>(deadline: Instant, work: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let deadline = Instant::now() + timeout;
-    let permit = tokio::time::timeout_at(deadline, permits.acquire_owned())
-        .await
-        .map_err(|_| ProbeFailure::Saturated)?
-        // The semaphore is never closed.
-        .map_err(|_| ProbeFailure::Saturated)?;
-    let handle = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        work()
-    });
-    match tokio::time::timeout_at(deadline, handle).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(_)) => Err(ProbeFailure::Panicked),
-        Err(_) => Err(ProbeFailure::TimedOut),
+    match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(work)).await {
+        Ok(Ok(value)) => Some(value),
+        _ => None,
     }
 }
 
 /// Discovers mounted filesystems this node could store payloads on.
 pub struct MountDiscovery {
     excluded: Vec<PathBuf>,
+    prober: Arc<Prober>,
+}
+
+/// State shared by every probe a discovery starts.
+struct Prober {
     probe: Arc<dyn MountProbe>,
     permits: Arc<Semaphore>,
-    probe_timeout: Duration,
+    timeout: Duration,
+    in_flight: Arc<Mutex<HashMap<PathBuf, Instant>>>,
 }
 
 impl MountDiscovery {
@@ -320,27 +286,66 @@ impl MountDiscovery {
         )
     }
 
-    /// Creates a discovery over an explicit probe.
-    ///
-    /// At most `probe_limit` probes occupy blocking threads at once, and each
-    /// probe gets `probe_timeout` from the moment it asks for a slot.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `probe_limit` is zero, which would make discovery always fail.
-    #[must_use]
-    pub fn with_probe(
+    /// At most `probe_limit` mount probes run at once, and each gets
+    /// `probe_timeout` from the moment it asks for a slot.
+    pub(crate) fn with_probe(
         excluded: Vec<PathBuf>,
         probe: Arc<dyn MountProbe>,
-        probe_limit: usize,
+        probe_limit: NonZeroUsize,
         probe_timeout: Duration,
     ) -> Self {
-        assert!(probe_limit > 0, "discovery needs at least one probe slot");
         Self {
             excluded,
-            probe,
-            permits: Arc::new(Semaphore::new(probe_limit)),
-            probe_timeout,
+            prober: Arc::new(Prober {
+                probe,
+                permits: Arc::new(Semaphore::new(probe_limit.get())),
+                timeout: probe_timeout,
+                in_flight: Arc::default(),
+            }),
+        }
+    }
+}
+
+impl Prober {
+    /// Claims `path` for probing, or says why it is not probed again.
+    fn claim(&self, path: &Path) -> Result<InFlight, ProbeOutcome> {
+        let mut in_flight = lock(&self.in_flight);
+        if let Some(started) = in_flight.get(path) {
+            // A probe older than the deadline has already missed it.
+            return Err(if started.elapsed() >= self.timeout {
+                ProbeOutcome::Unreachable
+            } else {
+                ProbeOutcome::NotProbed
+            });
+        }
+        in_flight.insert(path.to_path_buf(), Instant::now());
+        Ok(InFlight {
+            probes: Arc::clone(&self.in_flight),
+            path: path.to_path_buf(),
+        })
+    }
+
+    async fn probe_mount(&self, entry: MountEntry) -> ProbeOutcome {
+        let guard = match self.claim(&entry.mount_point) {
+            Ok(guard) => guard,
+            Err(outcome) => return outcome,
+        };
+        let deadline = Instant::now() + self.timeout;
+        let Ok(Ok(permit)) =
+            tokio::time::timeout_at(deadline, Arc::clone(&self.permits).acquire_owned()).await
+        else {
+            return ProbeOutcome::NotProbed;
+        };
+        let probe = Arc::clone(&self.probe);
+        let measured = run_blocking(deadline, move || {
+            // Released only when the system call returns, even after a timeout.
+            let _held = (permit, guard);
+            probe.measure(&entry)
+        })
+        .await;
+        match measured {
+            Some(Some(measurement)) => ProbeOutcome::Measured(measurement),
+            _ => ProbeOutcome::Unreachable,
         }
     }
 }
@@ -348,44 +353,33 @@ impl MountDiscovery {
 #[async_trait]
 impl DeviceDiscovery for MountDiscovery {
     async fn discover(&self) -> Result<Vec<DiscoveredDevice>, DeviceDiscoveryError> {
-        let probe = Arc::clone(&self.probe);
-        let mounts = run_probe(Arc::clone(&self.permits), self.probe_timeout, move || {
+        // Reading the mount table does not touch the filesystems, so it takes no
+        // probe slot and the list stays available while slots are stuck.
+        let probe = Arc::clone(&self.prober.probe);
+        let mounts = run_blocking(Instant::now() + self.prober.timeout, move || {
             probe.read_mounts()
         })
         .await
-        .map_err(|failure| {
-            DeviceDiscoveryError(match failure {
-                ProbeFailure::Saturated => {
-                    "too many discovery probes are still running; try again later".to_owned()
-                }
-                ProbeFailure::TimedOut => "reading the mount table timed out".to_owned(),
-                ProbeFailure::Panicked => "reading the mount table failed".to_owned(),
-            })
+        .ok_or_else(|| {
+            DeviceDiscoveryError("reading the mount table failed or timed out".to_owned())
         })??;
 
         let selected = select(&mounts, &self.excluded);
         let mut probes = JoinSet::new();
         for (index, entry) in selected.iter().cloned().enumerate() {
-            let probe = Arc::clone(&self.probe);
-            let permits = Arc::clone(&self.permits);
-            let timeout = self.probe_timeout;
-            probes.spawn(async move {
-                let measured = run_probe(permits, timeout, move || probe.measure(&entry)).await;
-                (index, measured.ok())
-            });
+            let prober = Arc::clone(&self.prober);
+            probes.spawn(async move { (index, prober.probe_mount(entry).await) });
         }
-        let mut measurements = vec![None; selected.len()];
+        let mut outcomes = vec![ProbeOutcome::NotProbed; selected.len()];
         while let Some(joined) = probes.join_next().await {
-            // A task that cannot be joined leaves its mount unmeasured, which
-            // reports it unavailable.
-            if let Ok((index, measured)) = joined {
-                measurements[index] = measured;
+            if let Ok((index, outcome)) = joined {
+                outcomes[index] = outcome;
             }
         }
         Ok(selected
             .iter()
-            .zip(measurements)
-            .map(|(entry, measured)| describe(entry, measured))
+            .zip(outcomes)
+            .map(|(entry, outcome)| describe(entry, outcome))
             .collect())
     }
 }
@@ -487,12 +481,19 @@ mod tests {
         }
     }
 
-    fn measured(_path: &Path) -> (u64, u64) {
-        (1_000, 400)
+    fn measured(rotational: Option<bool>) -> ProbeOutcome {
+        ProbeOutcome::Measured(Measurement {
+            total_bytes: 1_000,
+            available_bytes: 400,
+            rotational,
+        })
     }
 
-    fn unknown_rotation(_source: &str) -> Option<bool> {
-        None
+    fn selected_paths(mounts: &[MountEntry], excluded: &[PathBuf]) -> Vec<PathBuf> {
+        select(mounts, excluded)
+            .into_iter()
+            .map(|entry| entry.mount_point)
+            .collect()
     }
 
     /// Discovery must never propose the operating system's own filesystems.
@@ -517,12 +518,10 @@ mod tests {
             mount("/dev/sdb1", "/mnt/data", "ext4", "rw,relatime"),
         ];
 
-        let found = candidates(&mounts, &[], &measured, &unknown_rotation);
-        let paths: Vec<_> = found
-            .iter()
-            .map(|device| device.current_path.clone())
-            .collect();
-        assert_eq!(paths, vec![PathBuf::from("/mnt/data")]);
+        assert_eq!(
+            selected_paths(&mounts, &[]),
+            vec![PathBuf::from("/mnt/data")]
+        );
     }
 
     /// A read-only mount would produce a device that fails on its first write.
@@ -533,9 +532,10 @@ mod tests {
             mount("/dev/sdc1", "/mnt/data", "ext4", "rw"),
         ];
 
-        let found = candidates(&mounts, &[], &measured, &unknown_rotation);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].current_path, PathBuf::from("/mnt/data"));
+        assert_eq!(
+            selected_paths(&mounts, &[]),
+            vec![PathBuf::from("/mnt/data")]
+        );
     }
 
     /// Anything already in use is not a candidate, or an operator would be
@@ -552,41 +552,44 @@ mod tests {
             PathBuf::from("/mnt/nvme0"),
         ];
 
-        let found = candidates(&mounts, &excluded, &measured, &unknown_rotation);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].current_path, PathBuf::from("/mnt/spare"));
+        assert_eq!(
+            selected_paths(&mounts, &excluded),
+            vec![PathBuf::from("/mnt/spare")]
+        );
     }
 
     /// The kind reflects what the platform actually reported. Guessing NVMe from
     /// a device name would be inventing a hardware fact.
     #[test]
     fn device_kind_follows_the_platform_and_is_unknown_otherwise() {
-        let mounts = vec![mount("/dev/sdb1", "/mnt/data", "ext4", "rw")];
+        let entry = mount("/dev/sdb1", "/mnt/data", "ext4", "rw");
 
-        let spinning = candidates(&mounts, &[], &measured, &|_| Some(true));
-        assert_eq!(spinning[0].kind, DeviceKind::Hdd);
-        assert_eq!(spinning[0].hardware.rotational, Some(true));
+        let spinning = describe(&entry, measured(Some(true)));
+        assert_eq!(spinning.kind, DeviceKind::Hdd);
+        assert_eq!(spinning.hardware.rotational, Some(true));
 
-        let solid = candidates(&mounts, &[], &measured, &|_| Some(false));
-        assert_eq!(solid[0].kind, DeviceKind::Ssd);
+        let solid = describe(&entry, measured(Some(false)));
+        assert_eq!(solid.kind, DeviceKind::Ssd);
 
-        let unknown = candidates(&mounts, &[], &measured, &unknown_rotation);
-        assert_eq!(unknown[0].kind, DeviceKind::FilesystemDirectory);
-        assert_eq!(unknown[0].hardware.rotational, None);
+        let unknown = describe(&entry, measured(None));
+        assert_eq!(unknown.kind, DeviceKind::FilesystemDirectory);
+        assert_eq!(unknown.hardware.rotational, None);
     }
 
     /// Discovery reports capacity but never health: nothing has inspected the
     /// hardware, and `Healthy` would be a reading nobody took.
     #[test]
     fn discovery_reports_capacity_but_never_invents_health() {
-        let mounts = vec![mount("/dev/sdb1", "/mnt/data", "ext4", "rw")];
-        let found = candidates(&mounts, &[], &measured, &unknown_rotation);
+        let found = describe(
+            &mount("/dev/sdb1", "/mnt/data", "ext4", "rw"),
+            measured(None),
+        );
 
-        assert_eq!(found[0].capacity.raw_bytes, 1_000);
-        assert_eq!(found[0].capacity.available_bytes, 400);
-        assert_eq!(found[0].health, DeviceHealth::Unknown);
-        assert_eq!(found[0].hardware.temperature_celsius, None);
-        assert_eq!(found[0].stable_hardware_identifier, None);
+        assert_eq!(found.capacity.raw_bytes, 1_000);
+        assert_eq!(found.capacity.available_bytes, 400);
+        assert_eq!(found.health, DeviceHealth::Unknown);
+        assert_eq!(found.hardware.temperature_celsius, None);
+        assert_eq!(found.stable_hardware_identifier, None);
     }
 
     #[test]
@@ -605,11 +608,12 @@ mod tests {
         assert_eq!(parsed[1].mount_point, PathBuf::from("/mnt/my disk"));
     }
 
-    /// A probe whose measurements block until a separate thread releases them,
-    /// counting how many blocking probes are running at once.
+    /// A probe whose measurements of gated mounts block until released from
+    /// another thread. Other mounts answer at once.
     struct GatedProbe {
         mounts: Vec<MountEntry>,
-        state: std::sync::Mutex<GateState>,
+        gated: PathBuf,
+        state: Mutex<GateState>,
         changed: std::sync::Condvar,
     }
 
@@ -618,18 +622,25 @@ mod tests {
         released: bool,
         active: usize,
         peak: usize,
-        finished: usize,
+        started: usize,
     }
 
-    /// The longest a gated probe waits for release, so a regression that
-    /// blocks the runtime fails the test instead of hanging it.
+    /// Bounds how long a gated probe waits, so a regression fails instead of
+    /// hanging the test run.
     const GATE_SAFETY_VALVE: Duration = Duration::from_secs(10);
 
     impl GatedProbe {
+        /// Gates every mount.
         fn new(mounts: Vec<MountEntry>) -> Arc<Self> {
+            Self::gating(mounts, "/")
+        }
+
+        /// Gates only mounts under `gated`.
+        fn gating(mounts: Vec<MountEntry>, gated: &str) -> Arc<Self> {
             Arc::new(Self {
                 mounts,
-                state: std::sync::Mutex::new(GateState::default()),
+                gated: PathBuf::from(gated),
+                state: Mutex::new(GateState::default()),
                 changed: std::sync::Condvar::new(),
             })
         }
@@ -647,8 +658,9 @@ mod tests {
             self.state.lock().unwrap().peak
         }
 
-        fn finished(&self) -> usize {
-            self.state.lock().unwrap().finished
+        /// How many gated probes have started.
+        fn started(&self) -> usize {
+            self.state.lock().unwrap().started
         }
 
         /// Waits, without blocking the runtime, until `count` probes are held.
@@ -668,21 +680,23 @@ mod tests {
             Ok(self.mounts.clone())
         }
 
-        fn measure(&self, _entry: &MountEntry) -> Measurement {
-            let mut state = self.state.lock().unwrap();
-            state.active += 1;
-            state.peak = state.peak.max(state.active);
-            let (mut state, _) = self
-                .changed
-                .wait_timeout_while(state, GATE_SAFETY_VALVE, |state| !state.released)
-                .unwrap();
-            state.active -= 1;
-            state.finished += 1;
-            Measurement {
+        fn measure(&self, entry: &MountEntry) -> Option<Measurement> {
+            if entry.mount_point.starts_with(&self.gated) {
+                let mut state = self.state.lock().unwrap();
+                state.active += 1;
+                state.started += 1;
+                state.peak = state.peak.max(state.active);
+                let (mut state, _) = self
+                    .changed
+                    .wait_timeout_while(state, GATE_SAFETY_VALVE, |state| !state.released)
+                    .unwrap();
+                state.active -= 1;
+            }
+            Some(Measurement {
                 total_bytes: 1_000,
                 available_bytes: 400,
                 rotational: None,
-            }
+            })
         }
     }
 
@@ -699,10 +713,28 @@ mod tests {
             .collect()
     }
 
-    /// A hung probe must not stall the runtime thread it was requested from.
+    fn limit(slots: usize) -> NonZeroUsize {
+        NonZeroUsize::new(slots).unwrap()
+    }
+
+    fn health(found: &[DiscoveredDevice]) -> Vec<(PathBuf, DeviceHealth, u64)> {
+        found
+            .iter()
+            .map(|device| {
+                (
+                    device.current_path.clone(),
+                    device.health,
+                    device.capacity.raw_bytes,
+                )
+            })
+            .collect()
+    }
+
+    /// A hung probe must not stall the runtime thread discovery runs on.
     ///
-    /// The default test runtime has a single thread; if discovery blocked it,
-    /// the unrelated request could not run until the probe was released.
+    /// The default test runtime has a single thread, which this test body
+    /// shares with the discovery task. `wait_for_active` can only return if
+    /// that thread stays free while the probe is blocked.
     #[tokio::test]
     async fn a_blocked_probe_does_not_block_the_runtime_thread() {
         let probe = GatedProbe::new(data_mounts(1));
@@ -718,26 +750,14 @@ mod tests {
             async move { discovery.discover().await }
         });
         probe.wait_for_active(1).await;
+        assert!(!running.is_finished());
 
-        let unrelated = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::task::yield_now().await;
-            "served"
-        })
-        .await
-        .expect("an unrelated request stalled behind discovery");
-        assert_eq!(unrelated, "served");
-        assert_eq!(
-            probe.finished(),
-            0,
-            "the probe was released before the check"
-        );
-
-        // The probe is released from a thread other than the runtime's.
-        let releaser = std::thread::spawn({
+        std::thread::spawn({
             let probe = Arc::clone(&probe);
             move || probe.release()
-        });
-        releaser.join().unwrap();
+        })
+        .join()
+        .unwrap();
 
         let found = tokio::time::timeout(Duration::from_secs(5), running)
             .await
@@ -748,57 +768,60 @@ mod tests {
         assert_eq!(found[0].capacity.raw_bytes, 1_000);
     }
 
-    /// Repeated discovery requests cannot occupy more blocking threads than the
-    /// limit allows, and the work they were admitted for still completes.
+    /// Probes never occupy more blocking threads than the limit, and every
+    /// admitted probe completes once released.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn concurrent_discovery_work_is_bounded() {
-        const LIMIT: usize = 2;
-        let probe = GatedProbe::new(data_mounts(3));
+    async fn concurrent_probes_are_bounded() {
+        let probe = GatedProbe::new(data_mounts(5));
         let discovery = Arc::new(MountDiscovery::with_probe(
             Vec::new(),
             Arc::clone(&probe) as Arc<dyn MountProbe>,
-            LIMIT,
+            limit(2),
             Duration::from_secs(30),
         ));
 
-        let requests: Vec<_> = (0..4)
-            .map(|_| {
-                let discovery = Arc::clone(&discovery);
-                tokio::spawn(async move { discovery.discover().await })
-            })
-            .collect();
-        probe.wait_for_active(LIMIT).await;
-        // Give the waiting requests every chance to exceed the limit.
+        let first = tokio::spawn({
+            let discovery = Arc::clone(&discovery);
+            async move { discovery.discover().await }
+        });
+        probe.wait_for_active(2).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(probe.active(), LIMIT);
+        assert_eq!(probe.active(), 2);
+
+        // A concurrent request does not probe the same mounts again; nobody
+        // has a reading for them yet, so they are unknown, not unavailable.
+        let second = discovery.discover().await.unwrap();
+        assert!(
+            health(&second)
+                .iter()
+                .all(|(_, health, bytes)| *health == DeviceHealth::Unknown && *bytes == 0)
+        );
 
         probe.release();
-        for request in requests {
-            let found = tokio::time::timeout(Duration::from_secs(5), request)
-                .await
-                .expect("admitted discovery did not finish")
-                .unwrap()
-                .unwrap();
-            assert_eq!(found.len(), 3);
-            assert!(
-                found
-                    .iter()
-                    .all(|device| device.health == DeviceHealth::Unknown)
-            );
-        }
-        assert_eq!(probe.peak(), LIMIT);
-        assert_eq!(probe.finished(), 4 * 3);
+        let found = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("admitted probes did not finish")
+            .unwrap()
+            .unwrap();
+        assert!(
+            health(&found)
+                .iter()
+                .all(|(_, health, bytes)| *health == DeviceHealth::Unknown && *bytes == 1_000)
+        );
+        assert_eq!(probe.peak(), 2);
+        assert_eq!(probe.started(), 5);
     }
 
     /// A probe that misses its deadline reports the mount unavailable instead
-    /// of holding the request, and keeps its slot until its thread returns.
+    /// of holding the request, and the mount is not probed again while that
+    /// probe is still blocked.
     #[tokio::test]
-    async fn a_timed_out_probe_reports_the_mount_unavailable_and_keeps_its_slot() {
+    async fn a_timed_out_probe_is_unavailable_and_not_repeated() {
         let probe = GatedProbe::new(data_mounts(1));
         let discovery = MountDiscovery::with_probe(
             Vec::new(),
             Arc::clone(&probe) as Arc<dyn MountProbe>,
-            1,
+            limit(1),
             Duration::from_millis(100),
         );
 
@@ -806,28 +829,101 @@ mod tests {
             .await
             .expect("discovery waited on a hung probe")
             .unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].health, DeviceHealth::Unavailable);
-        assert_eq!(found[0].capacity.raw_bytes, 0);
-        assert_eq!(found[0].capacity.available_bytes, 0);
+        assert_eq!(
+            health(&found),
+            vec![(PathBuf::from("/mnt/data0"), DeviceHealth::Unavailable, 0)]
+        );
 
-        // The abandoned probe is still blocked on its thread, so the only slot
-        // is taken and a second request cannot start another probe.
-        assert_eq!(probe.active(), 1);
-        let refused = discovery.discover().await.unwrap_err();
-        assert!(refused.0.contains("too many discovery probes"), "{refused}");
+        probe.wait_for_active(1).await;
+        let again = discovery.discover().await.unwrap();
+        assert_eq!(again[0].health, DeviceHealth::Unavailable);
+        assert_eq!(probe.started(), 1);
 
         probe.release();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Ok(found) = discovery.discover().await
-                    && found[0].health == DeviceHealth::Unknown
-                {
-                    return found;
+                let found = discovery.discover().await.unwrap();
+                if found[0].health == DeviceHealth::Unknown && found[0].capacity.raw_bytes > 0 {
+                    return;
                 }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the slot was never returned");
+        .expect("the mount was never probed again after its probe returned");
+    }
+
+    /// One permanently hung share must not take discovery down with it: it
+    /// pins one thread, and every other mount keeps being measured.
+    #[tokio::test]
+    async fn one_hung_mount_does_not_starve_the_others() {
+        let mounts = vec![
+            mount("nfs:/export", "/mnt/nfs", "nfs4", "rw"),
+            mount("/dev/sdb1", "/mnt/zdata", "ext4", "rw"),
+        ];
+        let probe = GatedProbe::gating(mounts, "/mnt/nfs");
+        let discovery = MountDiscovery::with_probe(
+            Vec::new(),
+            Arc::clone(&probe) as Arc<dyn MountProbe>,
+            DEFAULT_PROBE_LIMIT,
+            Duration::from_millis(100),
+        );
+
+        for _ in 0..2 * DEFAULT_PROBE_LIMIT.get() {
+            let found = discovery.discover().await.unwrap();
+            assert_eq!(
+                health(&found),
+                vec![
+                    (PathBuf::from("/mnt/nfs"), DeviceHealth::Unavailable, 0),
+                    (PathBuf::from("/mnt/zdata"), DeviceHealth::Unknown, 1_000),
+                ]
+            );
+        }
+        assert_eq!(probe.started(), 1);
+        probe.release();
+    }
+
+    /// A mount that never got a probe slot was not looked at, so it is
+    /// unknown rather than unavailable.
+    #[tokio::test]
+    async fn a_mount_that_got_no_slot_is_unknown() {
+        let probe = GatedProbe::new(data_mounts(2));
+        let discovery = MountDiscovery::with_probe(
+            Vec::new(),
+            Arc::clone(&probe) as Arc<dyn MountProbe>,
+            limit(1),
+            Duration::from_millis(100),
+        );
+
+        let found = discovery.discover().await.unwrap();
+        let mut seen: Vec<_> = found.iter().map(|device| device.health).collect();
+        seen.sort_by_key(|health| format!("{health:?}"));
+        assert_eq!(seen, vec![DeviceHealth::Unavailable, DeviceHealth::Unknown]);
+        assert!(found.iter().all(|device| device.capacity.raw_bytes == 0));
+        probe.release();
+    }
+
+    /// A filesystem that fails at once is as unreachable as one that hangs.
+    #[tokio::test]
+    async fn a_failed_measurement_is_unavailable() {
+        struct FailingProbe;
+        impl MountProbe for FailingProbe {
+            fn read_mounts(&self) -> Result<Vec<MountEntry>, DeviceDiscoveryError> {
+                Ok(data_mounts(1))
+            }
+            fn measure(&self, _entry: &MountEntry) -> Option<Measurement> {
+                None
+            }
+        }
+        let discovery = MountDiscovery::with_probe(
+            Vec::new(),
+            Arc::new(FailingProbe),
+            DEFAULT_PROBE_LIMIT,
+            DEFAULT_PROBE_TIMEOUT,
+        );
+
+        let found = discovery.discover().await.unwrap();
+        assert_eq!(found[0].health, DeviceHealth::Unavailable);
+        assert_eq!(found[0].capacity.raw_bytes, 0);
     }
 }
