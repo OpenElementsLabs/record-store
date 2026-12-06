@@ -4,6 +4,12 @@
 //! of repeating it. In a cluster an activation gate restricts scanning to one
 //! node at a time, because expiring the same object from several nodes would
 //! create duplicate delete markers.
+//!
+//! The gate is checked before each scan and again before each expiry. An expiry
+//! already under way always finishes, so its audit intent gets its outcome. If
+//! the gate has closed by the next one, the scan stops there without advancing
+//! its cursor; the member that now holds the gate scans from the shared metadata,
+//! where whatever was already expired no longer appears.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -48,6 +54,14 @@ pub struct LifecycleRunResult {
 pub trait LifecycleGate: Send + Sync {
     /// Returns whether scanning is permitted right now.
     async fn active(&self) -> bool;
+}
+
+/// Whether a rule's pass ran to the end of its batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Completed,
+    /// The gate closed before an expiry; the cursor was left where it was.
+    Stopped,
 }
 
 /// Supervised lifecycle engine using durable per-rule cursors.
@@ -101,31 +115,53 @@ impl LifecycleWorker {
         })
     }
 
-    /// Runs one bounded pass over every enabled rule.
+    /// Runs one bounded pass over every enabled rule, if the gate allows it.
     pub async fn run_once(&self) -> Result<LifecycleRunResult, LifecycleError> {
+        if !self.permitted().await {
+            return Ok(LifecycleRunResult::default());
+        }
         let rules = self.metadata.list_lifecycle_rules(None).await?;
         let mut total = LifecycleRunResult::default();
         for rule in rules.into_iter().filter(|rule| rule.enabled) {
-            let result = self.run_rule(&rule).await?;
+            let (result, progress) = self.run_rule(&rule).await?;
             total.scanned = total.scanned.saturating_add(result.scanned);
             total.expired = total.expired.saturating_add(result.expired);
             total.skipped = total.skipped.saturating_add(result.skipped);
             total.failures = total.failures.saturating_add(result.failures);
+            if progress == Progress::Stopped {
+                info!("lifecycle scan stopped: the activation gate closed");
+                break;
+            }
         }
         Ok(total)
     }
 
-    /// Runs until cancellation; individual scan failures remain visible and retry later.
     /// Restricts scanning to when the gate allows it.
     ///
     /// A cluster runs one lifecycle scanner at a time: expiring the same object
     /// from several nodes would create duplicate delete markers and waste work.
+    /// The gate is checked before each scan and before each expiry; see the
+    /// module documentation for what happens when it closes mid-scan.
     #[must_use]
     pub fn with_activation_gate(mut self, gate: Arc<dyn LifecycleGate>) -> Self {
         self.gate = Some(gate);
         self
     }
 
+    /// The gate this worker scans under, if any.
+    #[must_use]
+    pub fn activation_gate(&self) -> Option<Arc<dyn LifecycleGate>> {
+        self.gate.clone()
+    }
+
+    async fn permitted(&self) -> bool {
+        match &self.gate {
+            Some(gate) => gate.active().await,
+            None => true,
+        }
+    }
+
+    /// Runs until cancellation; individual scan failures remain visible and retry later.
     pub async fn run(self, cancellation: CancellationToken) -> Result<(), LifecycleError> {
         let mut interval = tokio::time::interval(self.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -137,11 +173,6 @@ impl LifecycleWorker {
                     return Ok(());
                 }
                 _ = interval.tick() => {
-                    if let Some(gate) = &self.gate
-                        && !gate.active().await
-                    {
-                        continue;
-                    }
                     match self.run_once().await {
                     Ok(result) if result.scanned > 0 => info!(scanned = result.scanned, expired = result.expired, skipped = result.skipped, failures = result.failures, "lifecycle scan completed"),
                     Ok(_) => {},
@@ -152,7 +183,10 @@ impl LifecycleWorker {
         }
     }
 
-    async fn run_rule(&self, rule: &LifecycleRule) -> Result<LifecycleRunResult, LifecycleError> {
+    async fn run_rule(
+        &self,
+        rule: &LifecycleRule,
+    ) -> Result<(LifecycleRunResult, Progress), LifecycleError> {
         let bucket = self
             .metadata
             .get_bucket(rule.bucket_id)
@@ -174,6 +208,9 @@ impl LifecycleWorker {
             for object in page.objects {
                 result.scanned = result.scanned.saturating_add(1);
                 if object.modified_at <= cutoff {
+                    if !self.permitted().await {
+                        return Ok((result, Progress::Stopped));
+                    }
                     // Announced before the delete, like every other mutating
                     // path: a crash between the delete and its record would
                     // otherwise leave an expiry nobody can account for.
@@ -234,6 +271,9 @@ impl LifecycleWorker {
             for version in page.versions {
                 result.scanned = result.scanned.saturating_add(1);
                 if !version.is_latest && version.record.created_at() <= cutoff {
+                    if !self.permitted().await {
+                        return Ok((result, Progress::Stopped));
+                    }
                     let key = version.record.key().clone();
                     let version_id = version.record.version_id();
                     let intent = match self
@@ -312,7 +352,7 @@ impl LifecycleWorker {
             cursor.version_id = page.next_version_id_marker;
         }
         self.write_cursor(rule.id, &cursor).await?;
-        Ok(result)
+        Ok((result, Progress::Completed))
     }
 
     /// Records that Object Lock held a version back, naming the rule and why.
@@ -958,5 +998,238 @@ mod tests {
             Some(retained.version_id.to_string()).as_deref(),
             "the record names the version by its stable identifier"
         );
+    }
+
+    /// Two members over the same replicated catalog, each with its own cursors.
+    struct Members {
+        directory: tempfile::TempDir,
+        metadata: Arc<dyn MetadataRepository>,
+        bucket: Bucket,
+        audit: Arc<RedbAuditRepository>,
+        services: Services,
+    }
+
+    impl Members {
+        /// A bucket holding `keys`, all past a one-day expiration rule.
+        async fn with_expired(keys: &[&str]) -> Self {
+            let directory = tempdir().expect("temporary directory");
+            let metadata: Arc<dyn MetadataRepository> = Arc::new(
+                RedbMetadataRepository::open(directory.path().join("catalog.redb"))
+                    .await
+                    .expect("metadata"),
+            );
+            let bucket = Bucket {
+                id: BucketId::new(),
+                organization_id: OrganizationId::new(),
+                name: BucketName::new("handover").expect("bucket"),
+                created_at: Timestamp::now(),
+                versioning: VersioningState::Disabled,
+                quota: BucketQuota::default(),
+                storage_class: None,
+                durability_policy: None,
+                object_lock: None,
+                cors: None,
+            };
+            metadata.create_bucket(&bucket).await.expect("bucket");
+            let old = Timestamp::now() - time::days(3);
+            for key in keys {
+                metadata
+                    .put_object(
+                        &ObjectMetadata {
+                            id: ObjectId::new(),
+                            bucket_id: bucket.id,
+                            key: ObjectKey::new(*key).expect("key"),
+                            version_id: VersionId::new(),
+                            size: 0,
+                            checksum: Checksum::sha256([0_u8; 32]),
+                            payload_format: record_store_core::PayloadFormat::Plaintext,
+                            durability: record_store_core::DurabilityProfile::Single,
+                            etag: ETag::from_md5([0_u8; 16]),
+                            content_type: None,
+                            custom_metadata: BTreeMap::new(),
+                            created_at: old,
+                            modified_at: old,
+                        },
+                        None,
+                        WriteOrigin::Direct,
+                    )
+                    .await
+                    .expect("object");
+            }
+            metadata
+                .put_lifecycle_rule(&LifecycleRule {
+                    id: LifecycleRuleId::new(),
+                    bucket_id: bucket.id,
+                    prefix: String::new(),
+                    enabled: true,
+                    expiration: Some(ExpirationDays::new(1).expect("days")),
+                    noncurrent_version_expiration: None,
+                    created_at: Timestamp::now(),
+                    updated_at: Timestamp::now(),
+                })
+                .await
+                .expect("rule");
+            let storage: Arc<dyn ObjectStore> = Arc::new(
+                LocalFilesystemStore::open(
+                    directory.path().join("data"),
+                    directory.path().join("tmp"),
+                    Arc::clone(&metadata),
+                )
+                .await
+                .expect("storage"),
+            );
+            let audit = Arc::new(
+                RedbAuditRepository::open(directory.path().join("audit.redb"))
+                    .await
+                    .expect("audit"),
+            );
+            let services = Services::new(
+                storage,
+                Arc::clone(&metadata),
+                bucket.organization_id,
+                ServiceLimits {
+                    maximum_concurrent_operations: 4,
+                    admission_wait_limit_seconds: 5,
+                    maximum_custom_metadata_entries: 8,
+                    maximum_custom_metadata_bytes: 1024,
+                    object_lock: ObjectLockLimits::default(),
+                },
+            );
+            Self {
+                directory,
+                metadata,
+                bucket,
+                audit,
+                services,
+            }
+        }
+
+        async fn worker(&self, member: &str, gate: Arc<dyn LifecycleGate>) -> LifecycleWorker {
+            LifecycleWorker::open(
+                self.directory
+                    .path()
+                    .join(format!("{member}-lifecycle.redb")),
+                Arc::clone(&self.metadata),
+                self.services.clone(),
+                Arc::clone(&self.audit) as Arc<dyn record_store_audit::AuditRepository>,
+                Duration::from_secs(60),
+                100,
+            )
+            .await
+            .expect("lifecycle")
+            .with_activation_gate(gate)
+        }
+
+        async fn exists(&self, key: &str) -> bool {
+            self.metadata
+                .get_object(self.bucket.id, &ObjectKey::new(key).expect("key"))
+                .await
+                .expect("read")
+                .is_some()
+        }
+
+        /// How many expiries of `key` were started, across every member.
+        async fn expiries_announced(&self, key: &str) -> usize {
+            self.audit
+                .query(AuditQuery {
+                    operation: Some("lifecycle.expire-object".into()),
+                    resource_prefix: Some(format!("bucket:handover/{key}")),
+                    result: Some(AuditResult::Attempted),
+                    limit: 50,
+                    ..AuditQuery::default()
+                })
+                .await
+                .expect("audit query")
+                .events
+                .len()
+        }
+    }
+
+    struct FixedGate(bool);
+
+    #[async_trait]
+    impl LifecycleGate for FixedGate {
+        async fn active(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Leads until told otherwise. Its first check starts the scan and its
+    /// second precedes the first expiry; it holds the third open so a test can
+    /// move leadership while the scan is between two expiries.
+    #[derive(Default)]
+    struct HandoverGate {
+        checks: std::sync::atomic::AtomicUsize,
+        deposed: std::sync::atomic::AtomicBool,
+        paused: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl LifecycleGate for HandoverGate {
+        async fn active(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 2 {
+                self.paused.notify_one();
+                self.resume.notified().await;
+            }
+            !self.deposed.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A member that does not hold the gate does not scan, even when a pass is
+    /// started on it directly.
+    #[tokio::test]
+    async fn a_member_without_the_gate_does_not_scan() {
+        let members = Members::with_expired(&["a.txt", "b.txt"]).await;
+        let follower = members.worker("follower", Arc::new(FixedGate(false))).await;
+
+        let result = follower.run_once().await.expect("pass");
+
+        assert_eq!(result, LifecycleRunResult::default());
+        assert!(members.exists("a.txt").await);
+        assert!(members.exists("b.txt").await);
+        assert_eq!(members.expiries_announced("a.txt").await, 0);
+    }
+
+    /// Leadership moves while a scan is between two expiries. The deposed
+    /// member finishes the expiry it had started and stops before the next;
+    /// the new leader expires the rest, and no object is expired twice.
+    #[tokio::test]
+    async fn a_scan_stops_at_the_next_expiry_after_leadership_moves() {
+        let members = Members::with_expired(&["a.txt", "b.txt", "c.txt"]).await;
+        let gate = Arc::new(HandoverGate::default());
+        let old_leader = members
+            .worker("old", Arc::clone(&gate) as Arc<dyn LifecycleGate>)
+            .await;
+        let new_leader = members.worker("new", Arc::new(FixedGate(true))).await;
+
+        let paused_scan = tokio::spawn(async move { old_leader.run_once().await });
+        tokio::time::timeout(Duration::from_secs(5), gate.paused.notified())
+            .await
+            .expect("the scan never reached its second expiry");
+        assert!(!members.exists("a.txt").await, "the first expiry finished");
+        assert!(members.exists("b.txt").await);
+
+        gate.deposed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let taken_over = new_leader.run_once().await.expect("new leader's pass");
+        gate.resume.notify_one();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), paused_scan)
+            .await
+            .expect("the deposed scan did not stop")
+            .expect("scan task")
+            .expect("deposed pass");
+
+        assert_eq!(stopped.expired, 1);
+        assert_eq!(taken_over.expired, 2);
+        for key in ["a.txt", "b.txt", "c.txt"] {
+            assert!(!members.exists(key).await, "{key} expired");
+            assert_eq!(
+                members.expiries_announced(key).await,
+                1,
+                "{key} expired once"
+            );
+        }
     }
 }

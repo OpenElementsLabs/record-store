@@ -81,12 +81,44 @@ impl LeaderEventPumpGate {
 #[async_trait::async_trait]
 impl record_store_service::EventPumpGate for LeaderEventPumpGate {
     async fn active(&self) -> bool {
-        // A read barrier succeeds only where leadership is confirmed by a
-        // quorum. A follower, a member in a minority partition, and a member
-        // that merely believes it leads all fail it, which is the answer this
-        // gate needs.
-        self.consensus.read_barrier_index().await.is_ok()
+        leads_with_quorum(&self.consensus).await
     }
+}
+
+/// Restricts lifecycle expiration to the member that currently leads.
+///
+/// Every member sees the same replicated objects due to expire. Expiring them
+/// from several members at once would race on the same keys, and on a
+/// versioned bucket two expiries of one object leave two delete markers.
+///
+/// The worker checks this gate before each expiry. Leadership can still move
+/// between the check and the delete, so this keeps overlap to at most one
+/// object per handover rather than ruling it out.
+pub struct LeaderLifecycleGate {
+    consensus: Arc<MetadataConsensus>,
+}
+
+impl LeaderLifecycleGate {
+    /// Creates a gate over one member's consensus handle.
+    #[must_use]
+    pub const fn new(consensus: Arc<MetadataConsensus>) -> Self {
+        Self { consensus }
+    }
+}
+
+#[async_trait::async_trait]
+impl record_store_lifecycle::LifecycleGate for LeaderLifecycleGate {
+    async fn active(&self) -> bool {
+        leads_with_quorum(&self.consensus).await
+    }
+}
+
+/// Whether this member leads, as confirmed by a quorum.
+///
+/// A read barrier succeeds only there. A follower, a member in a minority
+/// partition, and a member that merely believes it leads all fail it.
+async fn leads_with_quorum(consensus: &MetadataConsensus) -> bool {
+    consensus.read_barrier_index().await.is_ok()
 }
 
 /// Running cluster-only services owned by the server process.
