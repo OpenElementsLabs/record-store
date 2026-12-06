@@ -25,6 +25,10 @@ async fn starts_serves_operational_routes_and_shuts_down() {
     let runtime = record_store_server::initialize(&config)
         .await
         .expect("initialize server");
+    assert!(
+        runtime.lifecycle_gate().is_none(),
+        "a standalone server always runs its own lifecycle scans"
+    );
     let api_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
@@ -418,6 +422,148 @@ async fn a_token_joined_node_enters_the_consensus_group() {
         .expect("first node bounded shutdown")
         .expect("first server task")
         .expect("first node clean shutdown");
+}
+
+/// Every member sees the same objects due to expire, so in a cluster only the
+/// leader may run lifecycle scans. Both members are built through the normal
+/// start-up path, and the gate their lifecycle workers scan under opens on
+/// exactly one of them: the one consensus reports as leader.
+#[tokio::test]
+async fn only_the_leader_runs_lifecycle_scans() {
+    const TOKEN: &str = "test-system-management-token-32-bytes-long";
+    let directory = tempdir().expect("temporary directory");
+    let reserve = || {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve RPC");
+        probe.local_addr().expect("RPC address")
+    };
+    let first_rpc = reserve();
+    let mut first = Config::default();
+    first.server.mode = DeploymentMode::Cluster;
+    first.server.unsupported_cluster_mode = true;
+    first.server.rpc_bind = first_rpc;
+    first.server.rpc_advertise = Some(first_rpc.to_string());
+    first.server.shutdown_grace_period_seconds = 2;
+    first.cluster.replication_factor = 2;
+    first.storage.data_directory = directory.path().join("first");
+    first.auth.root_access_key = Some("test-access".into());
+    first.auth.root_secret_key = Some(SecretValue::new("test-secret-at-least-sixteen"));
+    first.auth.management_system_token = Some(SecretValue::new(TOKEN));
+
+    let client = reqwest::Client::new();
+    let mut members = Vec::new();
+    let first_runtime = record_store_server::initialize(&first)
+        .await
+        .expect("initialize first member");
+    members.push(serve(first_runtime).await);
+
+    let issued = client
+        .post(format!(
+            "http://{}/api/v1/cluster/join-tokens",
+            members[0].api
+        ))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({ "lifetime_seconds": 300, "description": "lifecycle gate" }))
+        .send()
+        .await
+        .expect("issue join token")
+        .json::<serde_json::Value>()
+        .await
+        .expect("join token JSON");
+    let second_rpc = reserve();
+    let mut second = first.clone();
+    second.server.rpc_bind = second_rpc;
+    second.server.rpc_advertise = Some(second_rpc.to_string());
+    second.cluster.seeds = vec![first_rpc.to_string()];
+    second.cluster.join_token = Some(SecretValue::new(
+        issued["token"].as_str().expect("join token"),
+    ));
+    second.storage.data_directory = directory.path().join("second");
+    let second_runtime = record_store_server::initialize(&second)
+        .await
+        .expect("join second member");
+    members.push(serve(second_runtime).await);
+
+    let open_gates = || async {
+        let mut open = Vec::new();
+        for (index, member) in members.iter().enumerate() {
+            if member.gate.active().await {
+                open.push(index);
+            }
+        }
+        open
+    };
+    let leader = timeout(Duration::from_secs(15), async {
+        loop {
+            let open = open_gates().await;
+            assert!(
+                open.len() <= 1,
+                "several members may scan at once: {open:?}"
+            );
+            if let [leader] = open[..] {
+                return leader;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no member ever opened its lifecycle gate");
+
+    for _ in 0..5 {
+        assert_eq!(open_gates().await, vec![leader]);
+    }
+    for (index, member) in members.iter().enumerate() {
+        let status = client
+            .get(format!("http://{}/api/v1/cluster", member.api))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("cluster status")
+            .json::<serde_json::Value>()
+            .await
+            .expect("cluster status JSON");
+        let role = &status["metadata"]["role"];
+        assert_eq!(
+            role == "leader",
+            index == leader,
+            "member {index} is {role}"
+        );
+    }
+
+    for member in members.into_iter().rev() {
+        member.shutdown.send(()).expect("request shutdown");
+        timeout(Duration::from_secs(10), member.server)
+            .await
+            .expect("bounded shutdown")
+            .expect("server task")
+            .expect("clean shutdown");
+    }
+}
+
+/// A running cluster member and the handles a test needs to inspect and stop it.
+struct Member {
+    api: std::net::SocketAddr,
+    gate: std::sync::Arc<dyn record_store_lifecycle::LifecycleGate>,
+    shutdown: oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<Result<(), record_store_server::StartupError>>,
+}
+
+async fn serve(runtime: record_store_server::ServerRuntime) -> Member {
+    let gate = runtime
+        .lifecycle_gate()
+        .expect("a cluster member scans under a gate");
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind API");
+    let api = api_listener.local_addr().expect("API address");
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3");
+    let (shutdown, stop) = oneshot::channel();
+    let server = tokio::spawn(runtime.serve(s3_listener, api_listener, async move {
+        let _ = stop.await;
+    }));
+    Member {
+        api,
+        gate,
+        shutdown,
+        server,
+    }
 }
 
 /// The console-facing surface: session, capabilities, bucket accounting, and the

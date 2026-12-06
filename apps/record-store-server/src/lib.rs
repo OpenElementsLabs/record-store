@@ -31,7 +31,7 @@ use record_store_core::OrganizationId;
 use record_store_events::{
     EventError, EventRepository, RedbEventRepository, WebhookConfig, WebhookWorker,
 };
-use record_store_lifecycle::{LifecycleError, LifecycleWorker};
+use record_store_lifecycle::{LifecycleError, LifecycleGate, LifecycleWorker};
 use record_store_metadata::{MetadataError, MetadataRepository, RedbMetadataRepository};
 use record_store_service::{ObjectLockLimits, ServiceLimits, Services, StorageEventPump};
 use record_store_sharing::{CapabilityStore, SharingPolicy, SharingService, TicketIssuer};
@@ -63,6 +63,13 @@ pub struct ServerRuntime {
 }
 
 impl ServerRuntime {
+    /// The gate the lifecycle worker scans under: `None` in standalone mode,
+    /// where the only member always scans.
+    #[must_use]
+    pub fn lifecycle_gate(&self) -> Option<Arc<dyn LifecycleGate>> {
+        self.lifecycle_worker.activation_gate()
+    }
+
     /// Serves both listeners and applies the same shutdown signal to each.
     pub async fn serve<F>(
         self,
@@ -359,7 +366,7 @@ pub async fn initialize(config: &Config) -> Result<ServerRuntime, StartupError> 
             Arc::clone(&dependencies.consensus),
         )));
     }
-    let lifecycle_worker = LifecycleWorker::open(
+    let mut lifecycle_worker = LifecycleWorker::open(
         config
             .storage
             .data_directory
@@ -372,6 +379,13 @@ pub async fn initialize(config: &Config) -> Result<ServerRuntime, StartupError> 
         config.lifecycle.batch_size,
     )
     .await?;
+    if let Some(dependencies) = &cluster_dependencies {
+        // Every member sees the same objects due to expire; only the leader
+        // expires them.
+        lifecycle_worker = lifecycle_worker.with_activation_gate(Arc::new(
+            cluster::LeaderLifecycleGate::new(Arc::clone(&dependencies.consensus)),
+        ));
+    }
     // Capability tokens are encrypted at rest under the deployment's master key
     // when one is configured, and under the root secret otherwise — the same
     // derivation the credential store uses. Verification never depends on it, so

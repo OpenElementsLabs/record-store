@@ -20,6 +20,13 @@ publishes, so keep it factual and written for the people upgrading.
   recovers or the server restarts. While four of them are stuck, other mounts are
   listed with health `unknown` and no capacity.
 
+- **In cluster mode, only the leader runs lifecycle expiration.** Every member
+  used to scan and expire the same objects. Scans now run only on the member that
+  leads with a confirmed quorum. If leadership moves during a scan, the old leader
+  finishes the expiry it has started and stops before the next one; the new
+  leader picks up the rest. Clustered deployments are still experimental;
+  standalone servers are unaffected.
+
 ## [0.3.0] - 2026-10-29
 
 A minor release: a written compatibility promise, a start-up check that refuses
