@@ -4,7 +4,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Utc;
 use redb::{Database, ReadableDatabase};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -16,6 +15,7 @@ use crate::evaluate::evaluate_policies;
 use crate::keys::store_backend;
 use crate::schema::{ACCESS_KEYS, ACCOUNTS, ROTATED_CREDENTIALS};
 use crate::*;
+use record_store_core::Timestamp;
 
 /// Public service-account and credential descriptors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +118,7 @@ impl CredentialManager {
                 .info
                 .credential
                 .expires_at
-                .is_some_and(|expiry| expiry <= Utc::now())
+                .is_some_and(|expiry| expiry <= Timestamp::now())
         {
             return Err(CredentialStoreError::CredentialInactive);
         }

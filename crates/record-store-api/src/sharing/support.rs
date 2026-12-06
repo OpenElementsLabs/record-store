@@ -16,10 +16,10 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
 use record_store_audit::{AuditEvent, AuditResult};
 use record_store_core::{
-    BucketName, EmbedLinkId, ObjectKey, ObjectMetadata, PreviewKind, ShareLinkId, VersionId,
+    BucketName, EmbedLinkId, ObjectKey, ObjectMetadata, PreviewKind, ShareLinkId, Timestamp,
+    VersionId,
 };
 use record_store_service::ServiceError;
 use record_store_sharing::{
@@ -174,7 +174,7 @@ pub(crate) async fn record_public_denial(
 ) {
     let event = AuditEvent {
         event_id: record_store_core::AuditEventId::new(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         request_id: Some(request_id.to_string()),
         // A public visitor has no identity, and inventing one would be worse
         // than saying so.
@@ -204,7 +204,7 @@ pub(crate) async fn record_capability_audit<const N: usize>(
 ) {
     let event = AuditEvent {
         event_id: record_store_core::AuditEventId::new(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         request_id: Some(request_id.to_string()),
         principal: principal.audit_name().to_owned(),
         credential_id: None,

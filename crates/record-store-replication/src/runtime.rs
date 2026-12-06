@@ -11,12 +11,11 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
 use record_store_cluster::{
     ClusterCommand, NodeActivity, NodeCapacity, NodeState, Readiness, ReplicaState,
 };
 use record_store_consensus::{ClusterWrite, MetadataConsensus};
-use record_store_core::PayloadFormat;
+use record_store_core::{PayloadFormat, SignedDuration, Timestamp};
 use record_store_storage::ObjectStore;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -36,7 +35,7 @@ pub enum TaskStatus {
     /// The task is running normally.
     Running {
         /// Last time the task completed a pass.
-        last_pass_at: Option<DateTime<Utc>>,
+        last_pass_at: Option<Timestamp>,
     },
     /// The task stopped because shutdown was requested.
     Stopped,
@@ -48,7 +47,7 @@ pub enum TaskStatus {
         /// Why the task stopped.
         reason: String,
         /// When it stopped.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
 }
 
@@ -77,7 +76,7 @@ impl TaskHealth {
         self.set(
             name,
             TaskStatus::Running {
-                last_pass_at: Some(Utc::now()),
+                last_pass_at: Some(Timestamp::now()),
             },
         );
     }
@@ -94,7 +93,7 @@ impl TaskHealth {
             name,
             TaskStatus::Failed {
                 reason,
-                at: Utc::now(),
+                at: Timestamp::now(),
             },
         );
     }
@@ -239,7 +238,7 @@ pub struct RuntimeSettings {
     /// A payload the cluster does not know about may belong to a commit that has
     /// not reached this node yet, so age is what separates a real orphan from an
     /// in-flight write. When uncertain, the bytes are kept.
-    pub orphan_grace_period: chrono::TimeDelta,
+    pub orphan_grace_period: SignedDuration,
     /// Whether this node stores replicas.
     pub storage_node: bool,
 }
@@ -253,8 +252,7 @@ impl RuntimeSettings {
             coordinator: CoordinatorSettings::default(),
             reconcile_interval: Duration::from_secs(300),
             reconcile_batch: 1_024,
-            orphan_grace_period: chrono::TimeDelta::try_hours(24)
-                .unwrap_or_else(chrono::TimeDelta::zero),
+            orphan_grace_period: SignedDuration::from_hours(24),
             storage_node: true,
         }
     }
@@ -267,8 +265,7 @@ impl RuntimeSettings {
             coordinator: CoordinatorSettings::default(),
             reconcile_interval: Duration::from_secs(3_600),
             reconcile_batch: 0,
-            orphan_grace_period: chrono::TimeDelta::try_hours(24)
-                .unwrap_or_else(chrono::TimeDelta::zero),
+            orphan_grace_period: SignedDuration::from_hours(24),
             storage_node: false,
         }
     }
@@ -442,7 +439,7 @@ pub async fn report_heartbeat(
                 replication_backlog: backlog,
                 ..NodeActivity::default()
             },
-            at: Utc::now(),
+            at: Timestamp::now(),
         }))
         .await
         .map_err(|error| error.to_string())
@@ -457,7 +454,7 @@ pub async fn reconcile(
     context: &ClusterContext,
     payload_format: PayloadFormat,
     batch: usize,
-    orphan_grace_period: chrono::TimeDelta,
+    orphan_grace_period: SignedDuration,
 ) -> Result<(), String> {
     if batch == 0 {
         return Ok(());
@@ -486,7 +483,7 @@ pub async fn reconcile(
             false
         }
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let payloads = context
         .local
         .list_payloads(None, batch)
@@ -516,7 +513,7 @@ pub async fn reconcile(
                     ClusterCommand::AcknowledgeTombstone {
                         object_id: tombstone.object_id,
                         node_id: context.node_id,
-                        at: Utc::now(),
+                        at: Timestamp::now(),
                     },
                 ))
                 .await;
@@ -537,7 +534,7 @@ pub async fn reconcile(
                 .map_err(|error| error.to_string())?;
             let stale = located
                 .and_then(|(_, stat)| stat.modified_at)
-                .is_some_and(|modified| now.signed_duration_since(modified) > orphan_grace_period);
+                .is_some_and(|modified| now.duration_since(modified) > orphan_grace_period);
             if stale && authoritative {
                 context
                     .local
@@ -572,7 +569,7 @@ pub async fn reconcile(
                     state: observed,
                     checksum: Some(placement.checksum.clone()),
                     verified: observed == ReplicaState::Healthy,
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 }))
                 .await;
             repaired += 1;
@@ -620,7 +617,7 @@ pub async fn reconcile(
                 state: ReplicaState::Missing,
                 checksum: None,
                 verified: false,
-                at: Utc::now(),
+                at: Timestamp::now(),
             }))
             .await;
         missing += 1;
@@ -638,6 +635,7 @@ pub async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use record_store_core::Timestamp;
 
     /// Only a running task is healthy. A task that stopped for shutdown is not
     /// a failure, but it is also not doing its job, so it must not be reported
@@ -647,7 +645,7 @@ mod tests {
         assert!(TaskStatus::Running { last_pass_at: None }.healthy());
         assert!(
             TaskStatus::Running {
-                last_pass_at: Some(Utc::now())
+                last_pass_at: Some(Timestamp::now())
             }
             .healthy()
         );
@@ -655,7 +653,7 @@ mod tests {
         assert!(
             !TaskStatus::Failed {
                 reason: "panicked".into(),
-                at: Utc::now(),
+                at: Timestamp::now(),
             }
             .healthy()
         );

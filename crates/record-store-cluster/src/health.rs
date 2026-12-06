@@ -5,13 +5,13 @@
 //! mistakes cause recovery storms that damage a cluster more than the original
 //! fault did.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{ClusterConfig, FailureDetectionPolicy},
     topology::{ClusterTopology, NodeRecord, NodeState},
 };
+use record_store_core::{SignedDuration, Timestamp};
 
 /// A proposed lifecycle transition produced by failure detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,14 +29,14 @@ pub struct HealthTransition {
 pub fn evaluate_node(
     node: &NodeRecord,
     policy: &FailureDetectionPolicy,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<HealthTransition> {
     if node.state.is_administrative() {
         // Draining, maintenance, and decommissioned are operator decisions.
         return None;
     }
     let last_seen = node.last_heartbeat_at.unwrap_or(node.joined_at);
-    let silence = now.signed_duration_since(last_seen);
+    let silence = now.duration_since(last_seen);
     let suspect_after = seconds(policy.suspect_timeout_seconds);
     let offline_after = seconds(policy.offline_timeout_seconds);
 
@@ -46,7 +46,7 @@ pub fn evaluate_node(
             NodeState::Offline,
             format!(
                 "no heartbeat for {}s, exceeding the {}s offline timeout",
-                silence.num_seconds().max(0),
+                silence.as_secs().max(0),
                 policy.offline_timeout_seconds
             ),
         );
@@ -62,7 +62,7 @@ pub fn evaluate_node(
             NodeState::Suspect,
             format!(
                 "no heartbeat for {}s, exceeding the {}s suspect timeout",
-                silence.num_seconds().max(0),
+                silence.as_secs().max(0),
                 policy.suspect_timeout_seconds
             ),
         );
@@ -84,8 +84,8 @@ fn transition(node: &NodeRecord, state: NodeState, reason: String) -> Option<Hea
     Some(HealthTransition { state, reason })
 }
 
-fn seconds(value: u64) -> TimeDelta {
-    TimeDelta::try_seconds(i64::try_from(value).unwrap_or(i64::MAX)).unwrap_or_else(TimeDelta::zero)
+fn seconds(value: u64) -> SignedDuration {
+    SignedDuration::from_secs(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 /// Overall cluster health, reported separately for data and metadata.
@@ -309,7 +309,7 @@ pub enum Readiness {
 
 #[cfg(test)]
 mod tests {
-    use record_store_core::{ClusterId, NodeId};
+    use record_store_core::{ClusterId, NodeId, SignedDuration, Timestamp};
 
     use super::*;
     use crate::{
@@ -317,8 +317,8 @@ mod tests {
         version::ProtocolVersion,
     };
 
-    fn node(state: NodeState, last_heartbeat: Option<DateTime<Utc>>) -> NodeRecord {
-        let now = Utc::now();
+    fn node(state: NodeState, last_heartbeat: Option<Timestamp>) -> NodeRecord {
+        let now = Timestamp::now();
         NodeRecord {
             node_id: NodeId::new(),
             raft_id: 1,
@@ -351,8 +351,8 @@ mod tests {
     #[test]
     fn a_single_late_heartbeat_does_not_mark_a_node_offline() {
         let policy = FailureDetectionPolicy::default();
-        let now = Utc::now();
-        let late = now - TimeDelta::try_seconds(25).expect("delta");
+        let now = Timestamp::now();
+        let late = now - SignedDuration::from_secs(25);
         let record = node(NodeState::Healthy, Some(late));
         let transition = evaluate_node(&record, &policy, now).expect("suspect transition");
         assert_eq!(transition.state, NodeState::Suspect);
@@ -361,8 +361,8 @@ mod tests {
     #[test]
     fn prolonged_silence_moves_a_node_offline() {
         let policy = FailureDetectionPolicy::default();
-        let now = Utc::now();
-        let silent = now - TimeDelta::try_seconds(600).expect("delta");
+        let now = Timestamp::now();
+        let silent = now - SignedDuration::from_secs(600);
         let record = node(NodeState::Suspect, Some(silent));
         let transition = evaluate_node(&record, &policy, now).expect("offline transition");
         assert_eq!(transition.state, NodeState::Offline);
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn recovering_heartbeats_restore_health() {
         let policy = FailureDetectionPolicy::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let record = node(NodeState::Suspect, Some(now));
         let transition = evaluate_node(&record, &policy, now).expect("healthy transition");
         assert_eq!(transition.state, NodeState::Healthy);
@@ -380,8 +380,8 @@ mod tests {
     #[test]
     fn administrative_states_are_never_overridden() {
         let policy = FailureDetectionPolicy::default();
-        let now = Utc::now();
-        let silent = now - TimeDelta::try_seconds(10_000).expect("delta");
+        let now = Timestamp::now();
+        let silent = now - SignedDuration::from_secs(10_000);
         for state in [
             NodeState::Draining,
             NodeState::Maintenance,
@@ -460,9 +460,9 @@ mod tests {
             ClusterId::new(),
             config,
             vec![
-                node(NodeState::Healthy, Some(Utc::now())),
-                node(NodeState::Healthy, Some(Utc::now())),
-                node(NodeState::Offline, Some(Utc::now())),
+                node(NodeState::Healthy, Some(Timestamp::now())),
+                node(NodeState::Healthy, Some(Timestamp::now())),
+                node(NodeState::Offline, Some(Timestamp::now())),
             ],
         );
         let health = DataHealth::evaluate(&topology, 12, 0);

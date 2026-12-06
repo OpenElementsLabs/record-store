@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use chrono::Utc;
-use record_store_core::ServiceAccountId;
+use record_store_core::{ServiceAccountId, Timestamp};
 use redb::{ReadableDatabase, ReadableTable};
 use uuid::Uuid;
 
@@ -25,7 +24,7 @@ impl CredentialManager {
         validate_service_account_name(&name)?;
         validate_description(&description)?;
         validate_policy_statements(&statements)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let policy = Policy {
             id: Uuid::new_v4(),
             name,

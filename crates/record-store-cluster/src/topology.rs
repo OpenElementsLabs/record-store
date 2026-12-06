@@ -7,8 +7,7 @@ use std::{
     str::FromStr,
 };
 
-use chrono::{DateTime, Utc};
-use record_store_core::{ClusterId, NodeId};
+use record_store_core::{ClusterId, NodeId, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -531,7 +530,7 @@ pub struct NodeRegistration {
     #[serde(default)]
     pub devices: Vec<DeviceRecord>,
     /// Process start time, used to detect restarts.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 /// The replicated record describing one cluster member.
@@ -570,13 +569,13 @@ pub struct NodeRecord {
     /// Last activity report.
     pub activity: NodeActivity,
     /// First time the node joined.
-    pub joined_at: DateTime<Utc>,
+    pub joined_at: Timestamp,
     /// Last reported process start time.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// Last accepted heartbeat.
-    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_heartbeat_at: Option<Timestamp>,
     /// Time the current state was entered.
-    pub state_changed_at: DateTime<Utc>,
+    pub state_changed_at: Timestamp,
     /// Operator-visible reason for the current state.
     pub state_reason: Option<String>,
 }
@@ -588,7 +587,7 @@ impl NodeRecord {
         registration: NodeRegistration,
         raft_id: RaftNodeId,
         metadata_voter: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         Self {
             node_id: registration.node_id,
@@ -674,7 +673,7 @@ impl NodeRecord {
         &mut self,
         next: NodeState,
         reason: Option<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<bool, TopologyError> {
         if self.state == next {
             if reason.is_some() {
@@ -840,10 +839,10 @@ impl ClusterTopology {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
 
     use super::*;
     use crate::catalog::test_support::registration;
+    use record_store_core::Timestamp;
 
     #[test]
     fn storage_classes_reject_unsafe_labels() {
@@ -986,7 +985,7 @@ mod tests {
     /// records a fresh reason, so a repeated administrative action is safe.
     #[test]
     fn restating_the_current_state_is_a_no_op_that_still_records_a_reason() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut record = NodeRecord::joining(registration(), 1, true, now);
         record
             .transition(NodeState::Healthy, Some("joined".into()), now)
@@ -1001,7 +1000,7 @@ mod tests {
 
     #[test]
     fn an_impossible_transition_is_refused_and_leaves_the_state_alone() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut record = NodeRecord::joining(registration(), 1, true, now);
         record
             .transition(NodeState::Decommissioned, None, now)
@@ -1065,7 +1064,7 @@ mod tests {
     #[test]
     fn placement_eligibility_needs_both_a_usable_state_and_room() {
         let config = ClusterConfig::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut record = NodeRecord::joining(registration(), 1, true, now);
         record
             .transition(NodeState::Healthy, None, now)
@@ -1100,7 +1099,7 @@ mod tests {
     /// separate members, healthy nodes, and placement candidates correctly.
     #[test]
     fn the_topology_view_separates_members_from_placement_candidates() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let config = ClusterConfig::default();
         let mut healthy = NodeRecord::joining(registration(), 1, true, now);
         healthy

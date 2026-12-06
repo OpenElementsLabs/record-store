@@ -7,12 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, Utc};
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, Checksum, DefaultRetention, ETag, LockBlock,
     LockChangeRefused, ObjectId, ObjectKey, ObjectLockConfiguration, ObjectLockState,
-    ObjectMetadata, OrganizationId, Retention, RetentionMode, RetentionPeriod, VersionId,
-    VersioningState, WriteOrigin,
+    ObjectMetadata, OrganizationId, Retention, RetentionMode, RetentionPeriod, SignedDuration,
+    Timestamp, VersionId, VersioningState, WriteOrigin, time,
 };
 use record_store_metadata::{
     LockRelease, MetadataError, MetadataRepository, NewDeleteMarker, RedbMetadataRepository,
@@ -21,7 +20,7 @@ use record_store_metadata::{
 const TOLERANCE_SECONDS: u32 = 5;
 
 fn release() -> LockRelease {
-    LockRelease::new(Utc::now(), TOLERANCE_SECONDS)
+    LockRelease::new(Timestamp::now(), TOLERANCE_SECONDS)
 }
 
 fn locked_bucket(name: &str, default_retention: Option<DefaultRetention>) -> Bucket {
@@ -29,7 +28,7 @@ fn locked_bucket(name: &str, default_retention: Option<DefaultRetention>) -> Buc
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new(name).expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Enabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -40,7 +39,7 @@ fn locked_bucket(name: &str, default_retention: Option<DefaultRetention>) -> Buc
 }
 
 fn object(bucket: BucketId, key: &str) -> ObjectMetadata {
-    let now = Utc::now();
+    let now = Timestamp::now();
     ObjectMetadata {
         id: ObjectId::new(),
         bucket_id: bucket,
@@ -88,7 +87,7 @@ async fn locked_version(
 
 #[tokio::test]
 async fn a_version_under_compliance_retention_cannot_be_deleted_by_anyone() {
-    let retain_until = Utc::now() + Duration::days(30);
+    let retain_until = Timestamp::now() + time::days(30);
     let (_directory, repository, bucket, metadata) = locked_version(ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Compliance,
@@ -137,7 +136,7 @@ async fn a_governance_retention_yields_only_to_an_authorized_bypass() {
     let state = ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Governance,
-            retain_until: Utc::now() + Duration::days(30),
+            retain_until: Timestamp::now() + time::days(30),
         }),
         legal_hold: false,
     };
@@ -175,7 +174,7 @@ async fn a_legal_hold_blocks_deletion_in_either_mode_and_ignores_a_bypass() {
             // The retention is already elapsed, so the hold is doing all the work.
             retention: Some(Retention {
                 mode,
-                retain_until: Utc::now() - Duration::days(1),
+                retain_until: Timestamp::now() - time::days(1),
             }),
             legal_hold: true,
         };
@@ -201,7 +200,7 @@ async fn an_elapsed_retention_stops_blocking_the_delete() {
     let state = ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Compliance,
-            retain_until: Utc::now() - Duration::seconds(1),
+            retain_until: Timestamp::now() - SignedDuration::from_secs(1),
         }),
         legal_hold: false,
     };
@@ -220,7 +219,7 @@ async fn a_delete_marker_is_allowed_over_a_retained_version() {
     let state = ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Compliance,
-            retain_until: Utc::now() + Duration::days(30),
+            retain_until: Timestamp::now() + time::days(30),
         }),
         legal_hold: true,
     };
@@ -254,7 +253,7 @@ async fn overwriting_a_key_adds_a_version_and_leaves_the_locked_one_intact() {
     let state = ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Compliance,
-            retain_until: Utc::now() + Duration::days(30),
+            retain_until: Timestamp::now() + time::days(30),
         }),
         legal_hold: false,
     };
@@ -288,7 +287,7 @@ async fn overwriting_a_key_adds_a_version_and_leaves_the_locked_one_intact() {
 
 #[tokio::test]
 async fn a_compliance_retention_extends_but_never_shortens() {
-    let retain_until = Utc::now() + Duration::days(30);
+    let retain_until = Timestamp::now() + time::days(30);
     let (_directory, repository, bucket, metadata) = locked_version(ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Compliance,
@@ -300,7 +299,7 @@ async fn a_compliance_retention_extends_but_never_shortens() {
 
     let extended = Retention {
         mode: RetentionMode::Compliance,
-        retain_until: retain_until + Duration::days(1),
+        retain_until: retain_until + time::days(1),
     };
     let updated = repository
         .put_object_lock(
@@ -361,7 +360,7 @@ async fn a_lock_cannot_be_placed_on_a_bucket_without_object_lock() {
             ObjectLockState {
                 retention: Some(Retention {
                     mode: RetentionMode::Governance,
-                    retain_until: Utc::now() + Duration::days(1),
+                    retain_until: Timestamp::now() + time::days(1),
                 }),
                 legal_hold: false,
             },
@@ -401,13 +400,13 @@ async fn a_clock_behind_the_high_water_mark_refuses_to_release_a_retained_versio
     let state = ObjectLockState {
         retention: Some(Retention {
             mode: RetentionMode::Governance,
-            retain_until: Utc::now() + Duration::days(30),
+            retain_until: Timestamp::now() + time::days(30),
         }),
         legal_hold: false,
     };
     let (_directory, repository, bucket, metadata) = locked_version(state).await;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     repository
         .observe_clock(LockRelease::new(now, TOLERANCE_SECONDS))
         .await
@@ -415,7 +414,7 @@ async fn a_clock_behind_the_high_water_mark_refuses_to_release_a_retained_versio
 
     // A week earlier is well outside any NTP correction the tolerance absorbs.
     let rewound =
-        LockRelease::new(now - Duration::days(7), TOLERANCE_SECONDS).with_governance_bypass(true);
+        LockRelease::new(now - time::days(7), TOLERANCE_SECONDS).with_governance_bypass(true);
     let error = repository
         .delete_object_version(bucket.id, &metadata.key, metadata.version_id, rewound)
         .await
@@ -440,7 +439,7 @@ async fn a_clock_behind_the_high_water_mark_refuses_to_release_a_retained_versio
 
 #[tokio::test]
 async fn ordinary_clock_drift_inside_the_tolerance_is_absorbed() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (_directory, repository) = catalog().await;
     repository
         .observe_clock(LockRelease::new(now, TOLERANCE_SECONDS))
@@ -448,7 +447,7 @@ async fn ordinary_clock_drift_inside_the_tolerance_is_absorbed() {
         .expect("mark");
     repository
         .observe_clock(LockRelease::new(
-            now - Duration::seconds(i64::from(TOLERANCE_SECONDS) - 1),
+            now - SignedDuration::from_secs(i64::from(TOLERANCE_SECONDS) - 1),
             TOLERANCE_SECONDS,
         ))
         .await
@@ -462,13 +461,13 @@ async fn ordinary_clock_drift_inside_the_tolerance_is_absorbed() {
 async fn a_tightening_change_still_applies_while_the_clock_is_untrusted() {
     let (_directory, repository, bucket, metadata) =
         locked_version(ObjectLockState::default()).await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     repository
         .observe_clock(LockRelease::new(now, TOLERANCE_SECONDS))
         .await
         .expect("mark");
 
-    let rewound = LockRelease::new(now - Duration::days(7), TOLERANCE_SECONDS);
+    let rewound = LockRelease::new(now - time::days(7), TOLERANCE_SECONDS);
     let updated = repository
         .put_object_lock(
             bucket.id,
@@ -505,7 +504,7 @@ async fn a_tightening_change_still_applies_while_the_clock_is_untrusted() {
 async fn the_clock_mark_survives_a_restart() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("catalog.redb");
-    let now = Utc::now();
+    let now = Timestamp::now();
     {
         let repository = RedbMetadataRepository::open(&path).await.expect("open");
         repository
@@ -515,7 +514,7 @@ async fn the_clock_mark_survives_a_restart() {
     }
     let repository = RedbMetadataRepository::open(&path).await.expect("reopen");
     let error = repository
-        .observe_clock(LockRelease::new(now - Duration::days(1), TOLERANCE_SECONDS))
+        .observe_clock(LockRelease::new(now - time::days(1), TOLERANCE_SECONDS))
         .await
         .expect_err("the mark is durable, so a restart does not reset it");
     assert!(
@@ -543,7 +542,7 @@ async fn a_bucket_default_materializes_onto_versions_written_under_it() {
         .expect("bucket exists");
     let configuration = stored.object_lock.expect("object lock is enabled");
     let state = configuration
-        .initial_state_at(Utc::now())
+        .initial_state_at(Timestamp::now())
         .expect("initial state");
     assert_eq!(
         state.retention.expect("retention").mode,
@@ -571,7 +570,7 @@ async fn a_member_restored_from_a_snapshot_still_enforces_retention() {
     let metadata = object(bucket.id, "sealed");
     let retention = Retention {
         mode: RetentionMode::Compliance,
-        retain_until: Utc::now() + Duration::days(30),
+        retain_until: Timestamp::now() + time::days(30),
     };
     leader
         .put_object(
@@ -638,7 +637,7 @@ async fn a_member_restored_from_a_snapshot_inherits_the_clock_high_water_mark() 
     let leader = RedbMetadataRepository::open(directory.path().join("leader.redb"))
         .await
         .expect("catalog");
-    let far_ahead = Utc::now() + Duration::days(365);
+    let far_ahead = Timestamp::now() + time::days(365);
     leader
         .observe_clock(LockRelease::new(far_ahead, TOLERANCE_SECONDS))
         .await
@@ -666,7 +665,7 @@ async fn a_member_restored_from_a_snapshot_inherits_the_clock_high_water_mark() 
     .expect("join");
 
     let rolled_back = follower
-        .observe_clock(LockRelease::new(Utc::now(), TOLERANCE_SECONDS))
+        .observe_clock(LockRelease::new(Timestamp::now(), TOLERANCE_SECONDS))
         .await;
     assert!(
         matches!(rolled_back, Err(MetadataError::ClockWentBackwards)),

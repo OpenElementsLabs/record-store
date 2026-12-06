@@ -5,11 +5,11 @@ use std::{collections::BTreeMap, net::IpAddr, path::Path, sync::Arc, time::Durat
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use record_store_core::{
-    DEFAULT_CACHE_BYTES, EventId, MutationEvent, VersionId, WebhookId, open_database_with_cache,
+    DEFAULT_CACHE_BYTES, EventId, MutationEvent, SignedDuration, Timestamp, VersionId, WebhookId,
+    open_database_with_cache,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use reqwest::{Client, Url, redirect::Policy};
@@ -49,15 +49,15 @@ const MAX_ERROR_SUMMARY: usize = 512;
 ///
 /// The sign bit is flipped so byte ordering matches numeric ordering for
 /// timestamps on both sides of the epoch.
-fn event_time_key(time: DateTime<Utc>, id: EventId) -> Vec<u8> {
+fn event_time_key(time: Timestamp, id: EventId) -> Vec<u8> {
     let mut key = Vec::with_capacity(24);
-    key.extend_from_slice(&((time.timestamp_millis() as u64) ^ (1_u64 << 63)).to_be_bytes());
+    key.extend_from_slice(&((time.unix_millis() as u64) ^ (1_u64 << 63)).to_be_bytes());
     key.extend_from_slice(id.as_uuid().as_bytes());
     key
 }
 
 /// Builds the exclusive upper bound for a time filter.
-fn upper_time_key(time: DateTime<Utc>) -> Vec<u8> {
+fn upper_time_key(time: Timestamp) -> Vec<u8> {
     let mut key = event_time_key(time, EventId::from_uuid(Uuid::max()));
     key.push(0);
     key
@@ -76,7 +76,7 @@ pub struct StorageEvent {
     pub id: EventId,
     #[serde(rename = "type")]
     pub event_type: StorageEventType,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub bucket: String,
     pub object: Option<String>,
     pub version_id: Option<VersionId>,
@@ -91,7 +91,7 @@ impl StorageEvent {
         Self {
             id: EventId::new(),
             event_type,
-            time: Utc::now(),
+            time: Timestamp::now(),
             bucket: bucket.into(),
             object: None,
             version_id: None,
@@ -142,8 +142,8 @@ pub struct WebhookSubscription {
     pub bucket_filter: Option<String>,
     pub object_prefix_filter: Option<String>,
     pub enabled: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Subscription returned at creation time with its one-time signing secret.
@@ -161,7 +161,7 @@ pub struct WebhookDeliveryLog {
     pub webhook_id: WebhookId,
     pub attempt: u32,
     pub http_status: Option<u16>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub success: bool,
     pub error_summary: Option<String>,
 }
@@ -184,7 +184,7 @@ struct PendingDelivery {
     event_id: EventId,
     webhook_id: WebhookId,
     attempts: u32,
-    next_attempt_at: DateTime<Utc>,
+    next_attempt_at: Timestamp,
 }
 
 /// Validated subscription input.
@@ -229,9 +229,9 @@ impl Default for WebhookConfig {
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
     /// Inclusive lower time bound.
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     /// Inclusive upper time bound.
-    pub until: Option<DateTime<Utc>>,
+    pub until: Option<Timestamp>,
     /// Exact bucket name filter.
     pub bucket: Option<String>,
     /// Exact event-type filter.
@@ -239,7 +239,7 @@ pub struct EventQuery {
     /// Object-key prefix filter.
     pub object_prefix: Option<String>,
     /// Cursor from a previous page.
-    pub after: Option<(DateTime<Utc>, EventId)>,
+    pub after: Option<(Timestamp, EventId)>,
     /// Maximum events returned.
     pub limit: usize,
 }
@@ -250,7 +250,7 @@ pub struct EventPage {
     /// Events ordered newest first.
     pub events: Vec<StorageEvent>,
     /// Cursor for the next page, when more events match.
-    pub next: Option<(DateTime<Utc>, EventId)>,
+    pub next: Option<(Timestamp, EventId)>,
 }
 
 #[async_trait]
@@ -556,7 +556,7 @@ impl RedbEventRepository {
         let db = Arc::clone(&self.database);
         let maximum_attempts = self.config.maximum_attempts;
         tokio::task::spawn_blocking(move || {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let log = WebhookDeliveryLog {
                 id: Uuid::new_v4(),
                 event_id: pending.event_id,
@@ -585,7 +585,7 @@ impl RedbEventRepository {
                     let updated = PendingDelivery {
                         attempts: attempt,
                         next_attempt_at: now
-                            + chrono::Duration::seconds(
+                            + SignedDuration::from_secs(
                                 i64::try_from(delay_seconds + jitter).unwrap_or(i64::MAX),
                             ),
                         ..pending
@@ -657,7 +657,7 @@ fn insert_event_tx(write: &redb::WriteTransaction, event: &StorageEvent) -> Resu
                 event_id: event.id,
                 webhook_id,
                 attempts: 0,
-                next_attempt_at: Utc::now(),
+                next_attempt_at: Timestamp::now(),
             };
             let bytes = serde_json::to_vec(&pending)?;
             queue
@@ -819,7 +819,7 @@ impl EventRepository for RedbEventRepository {
         getrandom::fill(&mut raw_secret).map_err(|_| EventError::Crypto)?;
         let signing_secret = URL_SAFE_NO_PAD.encode(raw_secret);
         let encrypted_secret = self.encrypt_secret(signing_secret.as_bytes())?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let subscription = WebhookSubscription {
             id: WebhookId::new(),
             target_url: request.target_url,
@@ -889,7 +889,7 @@ impl EventRepository for RedbEventRepository {
                 .ok_or(EventError::WebhookNotFound)?
             };
             stored.subscription.enabled = enabled;
-            stored.subscription.updated_at = Utc::now();
+            stored.subscription.updated_at = Timestamp::now();
             {
                 let mut table = write.open_table(SUBSCRIPTIONS).map_err(database_error)?;
                 let bytes = serde_json::to_vec(&stored)?;
@@ -962,7 +962,7 @@ impl EventRepository for RedbEventRepository {
         let due = tokio::task::spawn_blocking(move || {
             let read = db.begin_read().map_err(database_error)?;
             let table = read.open_table(PENDING).map_err(database_error)?;
-            let now = Utc::now();
+            let now = Timestamp::now();
             let mut out = Vec::new();
             for item in table.iter().map_err(database_error)? {
                 let (_, value) = item.map_err(database_error)?;
@@ -1089,8 +1089,8 @@ fn pending_key(event_id: EventId, webhook_id: WebhookId) -> Vec<u8> {
     key.extend_from_slice(webhook_id.as_uuid().as_bytes());
     key
 }
-fn ordered_key(timestamp: DateTime<Utc>, id: Uuid) -> Vec<u8> {
-    let encoded = timestamp.timestamp_millis() as u64 ^ (1_u64 << 63);
+fn ordered_key(timestamp: Timestamp, id: Uuid) -> Vec<u8> {
+    let encoded = timestamp.unix_millis() as u64 ^ (1_u64 << 63);
     let mut key = encoded.to_be_bytes().to_vec();
     key.extend_from_slice(id.as_bytes());
     key
@@ -1138,18 +1138,18 @@ mod tests {
         .await
         .expect("open");
 
-        let base = Utc::now() - chrono::Duration::seconds(600);
+        let base = Timestamp::now() - SignedDuration::from_secs(600);
         for index in 0..5_i64 {
             let mut event = StorageEvent::new(StorageEventType::ObjectCreated, "uploads").object(
                 format!("images/photo-{index}.jpg"),
                 None,
                 Some(index as u64),
             );
-            event.time = base + chrono::Duration::seconds(index * 10);
+            event.time = base + SignedDuration::from_secs(index * 10);
             repository.publish(&event).await.expect("publish");
         }
         let mut other = StorageEvent::new(StorageEventType::BucketCreated, "reports");
-        other.time = base + chrono::Duration::seconds(5);
+        other.time = base + SignedDuration::from_secs(5);
         repository.publish(&other).await.expect("publish");
 
         let page = repository
@@ -1213,7 +1213,7 @@ mod tests {
 
         let bounded = repository
             .list_events(EventQuery {
-                since: Some(base + chrono::Duration::seconds(30)),
+                since: Some(base + SignedDuration::from_secs(30)),
                 limit: 100,
                 ..EventQuery::default()
             })
@@ -1236,7 +1236,7 @@ mod tests {
         )
         .await
         .expect("open");
-        let base = Utc::now() - chrono::Duration::seconds(3_600);
+        let base = Timestamp::now() - SignedDuration::from_secs(3_600);
         for index in 0..37_i64 {
             let bucket = if index % 3 == 0 { "other" } else { "uploads" };
             let mut event = StorageEvent::new(StorageEventType::ObjectCreated, bucket).object(
@@ -1245,7 +1245,7 @@ mod tests {
                 Some(1),
             );
             // Some events share a timestamp, so the id must break ties.
-            event.time = base + chrono::Duration::seconds(index / 2);
+            event.time = base + SignedDuration::from_secs(index / 2);
             repository.publish(&event).await.expect("publish");
         }
         for bucket in [None, Some("uploads".to_owned())] {

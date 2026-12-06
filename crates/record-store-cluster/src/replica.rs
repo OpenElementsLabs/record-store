@@ -7,8 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
-use record_store_core::{Checksum, DeviceId, NodeId, ObjectId};
+use record_store_core::{Checksum, DeviceId, NodeId, ObjectId, SignedDuration, Timestamp};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
@@ -83,9 +82,9 @@ pub struct Replica {
     /// Checksum the node last confirmed for the stored bytes.
     pub checksum: Option<Checksum>,
     /// Time the replica record was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last time the node verified the stored bytes.
-    pub verified_at: Option<DateTime<Utc>>,
+    pub verified_at: Option<Timestamp>,
     /// Monotonic counter incremented by each successful rebuild.
     pub generation: u64,
 }
@@ -93,13 +92,13 @@ pub struct Replica {
 impl Replica {
     /// Creates a pending replica record for a placement target.
     #[must_use]
-    pub fn pending(node_id: NodeId, size: u64, now: DateTime<Utc>) -> Self {
+    pub fn pending(node_id: NodeId, size: u64, now: Timestamp) -> Self {
         Self::pending_on(node_id, DeviceRecord::legacy_id(node_id), size, now)
     }
 
     /// Creates a pending record for an exact device target.
     #[must_use]
-    pub fn pending_on(node_id: NodeId, device_id: DeviceId, size: u64, now: DateTime<Utc>) -> Self {
+    pub fn pending_on(node_id: NodeId, device_id: DeviceId, size: u64, now: Timestamp) -> Self {
         Self {
             node_id,
             device_id,
@@ -115,7 +114,7 @@ impl Replica {
 
     /// Creates a verified replica record.
     #[must_use]
-    pub fn healthy(node_id: NodeId, size: u64, checksum: Checksum, now: DateTime<Utc>) -> Self {
+    pub fn healthy(node_id: NodeId, size: u64, checksum: Checksum, now: Timestamp) -> Self {
         Self::healthy_on(
             node_id,
             DeviceRecord::legacy_id(node_id),
@@ -132,7 +131,7 @@ impl Replica {
         device_id: DeviceId,
         size: u64,
         checksum: Checksum,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         Self {
             node_id,
@@ -157,8 +156,8 @@ struct ReplicaWire {
     location: String,
     size: u64,
     checksum: Option<Checksum>,
-    created_at: DateTime<Utc>,
-    verified_at: Option<DateTime<Utc>>,
+    created_at: Timestamp,
+    verified_at: Option<Timestamp>,
     generation: u64,
 }
 
@@ -211,9 +210,9 @@ pub struct PayloadPlacement {
     /// Known replicas ordered by node identifier.
     pub replicas: Vec<Replica>,
     /// Time the placement was first committed.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Time the placement was last modified.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl PayloadPlacement {
@@ -226,7 +225,7 @@ impl PayloadPlacement {
         desired_replicas: u8,
         storage_class: StorageClass,
         mut replicas: Vec<Replica>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         replicas.sort_by_key(|replica| (replica.node_id, replica.device_id));
         replicas.dedup_by_key(|replica| (replica.node_id, replica.device_id));
@@ -267,7 +266,7 @@ impl PayloadPlacement {
     }
 
     /// Inserts or replaces a replica, keeping deterministic order.
-    pub fn upsert_replica(&mut self, replica: Replica, now: DateTime<Utc>) {
+    pub fn upsert_replica(&mut self, replica: Replica, now: Timestamp) {
         match self.replicas.iter_mut().find(|existing| {
             existing.node_id == replica.node_id && existing.device_id == replica.device_id
         }) {
@@ -282,7 +281,7 @@ impl PayloadPlacement {
     }
 
     /// Removes a replica record, returning whether anything was removed.
-    pub fn remove_replica(&mut self, node_id: NodeId, now: DateTime<Utc>) -> bool {
+    pub fn remove_replica(&mut self, node_id: NodeId, now: Timestamp) -> bool {
         let before = self.replicas.len();
         self.replicas.retain(|replica| replica.node_id != node_id);
         let removed = self.replicas.len() != before;
@@ -297,7 +296,7 @@ impl PayloadPlacement {
         &mut self,
         node_id: NodeId,
         device_id: DeviceId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> bool {
         let before = self.replicas.len();
         self.replicas
@@ -450,19 +449,19 @@ pub struct Tombstone {
     /// Payload that must not exist anywhere.
     pub object_id: ObjectId,
     /// Time the deletion was committed.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Nodes that have not yet confirmed removal.
     pub pending_nodes: BTreeSet<NodeId>,
     /// Nodes that have confirmed removal.
     pub completed_nodes: BTreeSet<NodeId>,
     /// Time every known node had confirmed removal.
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
 }
 
 impl Tombstone {
     /// Creates a tombstone for every node that may still hold the payload.
     #[must_use]
-    pub fn new(object_id: ObjectId, nodes: BTreeSet<NodeId>, now: DateTime<Utc>) -> Self {
+    pub fn new(object_id: ObjectId, nodes: BTreeSet<NodeId>, now: Timestamp) -> Self {
         let completed_at = nodes.is_empty().then_some(now);
         Self {
             object_id,
@@ -474,7 +473,7 @@ impl Tombstone {
     }
 
     /// Records that a node removed its copy.
-    pub fn acknowledge(&mut self, node_id: NodeId, now: DateTime<Utc>) {
+    pub fn acknowledge(&mut self, node_id: NodeId, now: Timestamp) {
         self.pending_nodes.remove(&node_id);
         self.completed_nodes.insert(node_id);
         if self.pending_nodes.is_empty() && self.completed_at.is_none() {
@@ -493,12 +492,11 @@ impl Tombstone {
     /// Purging early would let a returning node resurrect deleted data, so the
     /// record is kept for the configured retention window after completion.
     #[must_use]
-    pub fn purgeable(&self, retention_hours: u32, now: DateTime<Utc>) -> bool {
+    pub fn purgeable(&self, retention_hours: u32, now: Timestamp) -> bool {
         match self.completed_at {
             Some(completed) => {
-                let retention = chrono::TimeDelta::try_hours(i64::from(retention_hours))
-                    .unwrap_or_else(chrono::TimeDelta::zero);
-                now.signed_duration_since(completed) >= retention
+                let retention = SignedDuration::from_hours(i64::from(retention_hours));
+                now.duration_since(completed) >= retention
             }
             None => false,
         }
@@ -507,8 +505,7 @@ impl Tombstone {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-    use record_store_core::ClusterId;
+    use record_store_core::{ClusterId, Timestamp};
 
     use super::*;
     use crate::{
@@ -543,10 +540,10 @@ mod tests {
             },
             devices: Vec::new(),
             activity: crate::topology::NodeActivity::default(),
-            joined_at: Utc::now(),
-            started_at: Utc::now(),
-            last_heartbeat_at: Some(Utc::now()),
-            state_changed_at: Utc::now(),
+            joined_at: Timestamp::now(),
+            started_at: Timestamp::now(),
+            last_heartbeat_at: Some(Timestamp::now()),
+            state_changed_at: Timestamp::now(),
             state_reason: None,
         }
     }
@@ -565,7 +562,7 @@ mod tests {
                 corrupt_node.clone(),
             ],
         );
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut placement = PayloadPlacement::new(
             ObjectId::new(),
             10,
@@ -598,16 +595,16 @@ mod tests {
     fn tombstones_complete_only_after_every_holder_confirms() {
         let first = NodeId::new();
         let second = NodeId::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut tombstone = Tombstone::new(ObjectId::new(), BTreeSet::from([first, second]), now);
         assert!(!tombstone.completed());
         tombstone.acknowledge(first, now);
         assert!(!tombstone.completed());
-        assert!(!tombstone.purgeable(1, now + TimeDelta::try_hours(100).expect("delta")));
+        assert!(!tombstone.purgeable(1, now + SignedDuration::from_hours(100)));
         tombstone.acknowledge(second, now);
         assert!(tombstone.completed());
         assert!(!tombstone.purgeable(1, now));
-        assert!(tombstone.purgeable(1, now + TimeDelta::try_hours(2).expect("delta")));
+        assert!(tombstone.purgeable(1, now + SignedDuration::from_hours(2)));
     }
 
     #[test]
@@ -619,7 +616,7 @@ mod tests {
             ClusterConfig::default(),
             vec![first.clone(), second.clone()],
         );
-        let now = Utc::now();
+        let now = Timestamp::now();
         let placement = PayloadPlacement::new(
             ObjectId::new(),
             10,

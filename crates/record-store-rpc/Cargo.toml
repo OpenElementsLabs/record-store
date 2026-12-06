@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 record-store-cluster = { path = "../record-store-cluster" }
@@ -17,6 +16,7 @@ record-store-core = { path = "../record-store-core" }
 record-store-protocol = { path = "../record-store-protocol" }
 record-store-storage = { path = "../record-store-storage" }
 openraft.workspace = true
+openraft-legacy.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true

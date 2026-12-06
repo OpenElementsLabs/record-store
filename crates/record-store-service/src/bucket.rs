@@ -2,10 +2,9 @@
 
 use std::sync::{Arc, atomic::Ordering};
 
-use chrono::Utc;
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, CorsConfiguration, ObjectLockConfiguration,
-    OrganizationId, VersioningState,
+    OrganizationId, Timestamp, VersioningState,
 };
 use record_store_metadata::MetadataRepository;
 
@@ -60,7 +59,7 @@ impl BucketService {
             id: BucketId::new(),
             organization_id: self.owner,
             name,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: if object_lock_enabled {
                 VersioningState::Enabled
             } else {

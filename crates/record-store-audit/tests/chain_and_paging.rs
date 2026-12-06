@@ -6,17 +6,16 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, Utc};
 use record_store_audit::{
     AuditEvent, AuditQuery, AuditRepository, AuditResult, RedbAuditRepository, chain,
 };
-use record_store_core::AuditEventId;
+use record_store_core::{AuditEventId, SignedDuration, Timestamp};
 use tempfile::tempdir;
 
 fn event(index: i64, principal: &str, operation: &str) -> AuditEvent {
     AuditEvent {
         event_id: AuditEventId::new(),
-        timestamp: Utc::now() - Duration::seconds(10_000 - index),
+        timestamp: Timestamp::now() - SignedDuration::from_secs(10_000 - index),
         request_id: Some(format!("req-{index}")),
         principal: principal.to_owned(),
         credential_id: None,
@@ -232,7 +231,7 @@ async fn records_written_before_the_chain_are_reported_as_unchained() {
         let write = database.begin_write().expect("write");
         {
             let mut table = write.open_table(events).expect("events");
-            let mut key = (legacy.timestamp.timestamp_micros().max(0) as u64)
+            let mut key = (legacy.timestamp.unix_micros().max(0) as u64)
                 .to_be_bytes()
                 .to_vec();
             key.extend_from_slice(legacy.event_id.as_uuid().as_bytes());

@@ -2,7 +2,7 @@ use std::fmt::{self, Display, Formatter};
 
 use axum::http::header;
 use record_store_config::DeploymentMode;
-use record_store_core::{Bucket, ClusterId, ObjectMetadata, VersionId};
+use record_store_core::{Bucket, ClusterId, ObjectMetadata, Timestamp, VersionId};
 use record_store_storage::StorageStatus;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -123,8 +123,8 @@ pub(crate) struct ObjectSummary {
     pub(crate) etag: String,
     pub(crate) checksum: String,
     pub(crate) version_id: VersionId,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
-    pub(crate) modified_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) created_at: Timestamp,
+    pub(crate) modified_at: Timestamp,
     pub(crate) custom_metadata: std::collections::BTreeMap<String, String>,
 }
 
@@ -262,7 +262,7 @@ pub(crate) struct ObjectVersionEntry {
     pub(crate) is_delete_marker: bool,
     /// Whether S3 exposes this entry as the special unversioned entry.
     pub(crate) is_null: bool,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) created_at: Timestamp,
     pub(crate) size: Option<u64>,
     pub(crate) etag: Option<String>,
     pub(crate) checksum: Option<String>,
@@ -282,13 +282,13 @@ pub(crate) struct DeleteVersionQuery {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct EventQueryParameters {
-    pub(crate) since: Option<chrono::DateTime<chrono::Utc>>,
-    pub(crate) until: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) since: Option<Timestamp>,
+    pub(crate) until: Option<Timestamp>,
     pub(crate) bucket: Option<String>,
     #[serde(rename = "type")]
     pub(crate) event_type: Option<record_store_events::StorageEventType>,
     pub(crate) prefix: Option<String>,
-    pub(crate) after_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) after_time: Option<Timestamp>,
     pub(crate) after_id: Option<record_store_core::EventId>,
     #[serde(default = "default_audit_limit")]
     pub(crate) limit: usize,
@@ -297,7 +297,7 @@ pub(crate) struct EventQueryParameters {
 #[derive(Debug, Serialize)]
 pub(crate) struct EventsResponse {
     pub(crate) events: Vec<record_store_events::StorageEvent>,
-    pub(crate) next_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) next_time: Option<Timestamp>,
     pub(crate) next_id: Option<record_store_core::EventId>,
 }
 

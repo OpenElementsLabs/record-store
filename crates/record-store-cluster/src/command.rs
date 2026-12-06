@@ -6,9 +6,9 @@
 //! produces byte-identical state. That property is what allows the cluster
 //! catalog to be a consensus state machine rather than a shared database.
 
-use chrono::{DateTime, Utc};
 use record_store_core::{
-    Checksum, ClusterId, ClusterOperationId, DeviceId, JoinTokenId, NodeId, ObjectId, ReplicaTaskId,
+    Checksum, ClusterId, ClusterOperationId, DeviceId, JoinTokenId, NodeId, ObjectId,
+    ReplicaTaskId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +36,7 @@ pub struct ClusterIdentity {
     /// Durable cluster-catalog layout version.
     pub cluster_format_version: u32,
     /// Time the cluster was initialized.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// How many times metadata authority has been rebuilt by an operator.
     ///
     /// Zero for a cluster that has never needed disaster recovery. Each
@@ -55,7 +55,7 @@ pub struct ClusterIdentity {
     pub recovery_id: Option<uuid::Uuid>,
     /// When authority was last rebuilt.
     #[serde(default)]
-    pub recovered_at: Option<DateTime<Utc>>,
+    pub recovered_at: Option<Timestamp>,
 }
 
 impl ClusterIdentity {
@@ -67,7 +67,7 @@ impl ClusterIdentity {
     pub const fn founding(
         cluster_id: ClusterId,
         cluster_format_version: u32,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> Self {
         Self {
             cluster_id,
@@ -114,21 +114,21 @@ pub enum ClusterCommand {
         /// Operator-supplied explanation, kept for the audit trail.
         reason: String,
         /// When the recovery was performed.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Replace the cluster-wide configuration.
     UpdateConfig {
         /// Validated replacement configuration.
         config: Box<ClusterConfig>,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Register a node, assigning a consensus member identifier if it is new.
     RegisterNode {
         /// What the node reported about itself.
         registration: Box<NodeRegistration>,
         /// Time of registration.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Record a heartbeat's capacity and activity report.
     Heartbeat {
@@ -139,7 +139,7 @@ pub enum ClusterCommand {
         /// Bounded activity counters.
         activity: NodeActivity,
         /// Heartbeat time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Update the addressing and labelling a node advertises.
     UpdateNodeDescriptor {
@@ -159,9 +159,9 @@ pub enum ClusterCommand {
         /// Topology labels.
         failure_domain: FailureDomain,
         /// Process start time.
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
         /// Time of the update.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Apply a validated node lifecycle transition.
     SetNodeState {
@@ -172,7 +172,7 @@ pub enum ClusterCommand {
         /// Operator-facing reason.
         reason: Option<String>,
         /// Time of the transition.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Register or refresh an explicitly configured device.
     RegisterDevice {
@@ -181,7 +181,7 @@ pub enum ClusterCommand {
         /// Device record supplied by that node or an administrator.
         device: Box<DeviceRecord>,
         /// Time of registration.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Apply a validated device lifecycle transition.
     /// Defines or replaces a storage policy.
@@ -189,14 +189,14 @@ pub enum ClusterCommand {
         /// Policy being committed. Its class is its identity.
         policy: Box<crate::policy::StoragePolicy>,
         /// Commit time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Removes a storage policy.
     DeleteStoragePolicy {
         /// Class being removed.
         class: crate::topology::StorageClass,
         /// Commit time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     SetDeviceState {
         /// Node serving the device.
@@ -206,7 +206,7 @@ pub enum ClusterCommand {
         /// Requested lifecycle state.
         state: DeviceState,
         /// Time of transition.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Change whether a node votes in the metadata consensus group.
     SetNodeMetadataVoter {
@@ -215,7 +215,7 @@ pub enum ClusterCommand {
         /// Whether the node should vote.
         voter: bool,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Remove a node record entirely, after decommissioning.
     ForgetNode {
@@ -234,7 +234,7 @@ pub enum ClusterCommand {
         /// Replica record.
         replica: Box<Replica>,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Change a replica's state, for example after verification found damage.
     SetReplicaState {
@@ -249,7 +249,7 @@ pub enum ClusterCommand {
         /// Whether this update counts as a successful verification.
         verified: bool,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Change a replica's state on one exact device.
     SetReplicaStateOnDevice {
@@ -266,7 +266,7 @@ pub enum ClusterCommand {
         /// Whether this update counts as successful verification.
         verified: bool,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Remove a replica record after its bytes were released.
     RemoveReplica {
@@ -275,7 +275,7 @@ pub enum ClusterCommand {
         /// Node that released the bytes.
         node_id: NodeId,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Remove one exact device replica after its bytes were released.
     RemoveReplicaFromDevice {
@@ -286,7 +286,7 @@ pub enum ClusterCommand {
         /// Device that released the bytes.
         device_id: DeviceId,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Change the desired replica count for one payload.
     SetDesiredReplicas {
@@ -295,14 +295,14 @@ pub enum ClusterCommand {
         /// New desired replica count.
         desired: u8,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Delete placement metadata and create a durable tombstone.
     DeletePlacement {
         /// Payload to delete everywhere.
         object_id: ObjectId,
         /// Time of the deletion.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Record that a node removed its copy of a tombstoned payload.
     AcknowledgeTombstone {
@@ -311,7 +311,7 @@ pub enum ClusterCommand {
         /// Node confirming removal.
         node_id: NodeId,
         /// Time of the acknowledgement.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Purge a fully acknowledged tombstone past its retention window.
     PurgeTombstone {
@@ -332,7 +332,7 @@ pub enum ClusterCommand {
         /// Lease duration.
         lease_seconds: u64,
         /// Claim time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Mark a task completed.
     ///
@@ -349,7 +349,7 @@ pub enum ClusterCommand {
         #[serde(default)]
         fence: u64,
         /// Completion time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Record a task failure, parking it once retries are exhausted.
     FailTask {
@@ -366,7 +366,7 @@ pub enum ClusterCommand {
         /// Attempts permitted before parking.
         maximum_attempts: u32,
         /// Failure time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Return a task to the queue, for example after a lease expired.
     RequeueTask {
@@ -375,7 +375,7 @@ pub enum ClusterCommand {
         /// Optional reason.
         reason: Option<String>,
         /// Requeue time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Cancel a task that is no longer needed.
     CancelTask {
@@ -384,7 +384,7 @@ pub enum ClusterCommand {
         /// Cancellation reason.
         reason: String,
         /// Cancellation time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Remove a finished task record.
     PurgeTask {
@@ -407,7 +407,7 @@ pub enum ClusterCommand {
         /// Operator-facing message.
         message: Option<String>,
         /// Update time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Store a newly issued join token.
     IssueJoinToken {
@@ -419,14 +419,14 @@ pub enum ClusterCommand {
         /// Token that was used.
         token_id: JoinTokenId,
         /// Use time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Revoke a join token.
     RevokeJoinToken {
         /// Token to revoke.
         token_id: JoinTokenId,
         /// Revocation time.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Remove an unusable join token record.
     PurgeJoinToken {
@@ -445,7 +445,7 @@ pub enum ClusterCommand {
         /// Whether the credential is disabled.
         disabled: bool,
         /// Time of the change.
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
 }
 
@@ -584,7 +584,7 @@ pub fn enqueue_repair(
     healthy: u32,
     desired: u32,
     size: u64,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> ClusterCommand {
     let priority = crate::tasks::ReplicaTaskPriority::classify(kind, healthy, desired);
     ClusterCommand::EnqueueTask {
@@ -594,7 +594,6 @@ pub fn enqueue_repair(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use record_store_core::{NodeId, ObjectId, ReplicaTaskId};
 
     use super::*;
@@ -602,7 +601,7 @@ mod tests {
     use crate::tasks::{ReplicaTaskKind, ReplicaTaskPriority, ReplicaTaskState};
 
     fn sample_commands() -> Vec<(ClusterCommand, &'static str)> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         vec![
             (
                 ClusterCommand::InitializeCluster {
@@ -673,7 +672,7 @@ mod tests {
     /// for the wrong one would let a caller act on a record it never received.
     #[test]
     fn an_outcome_accessor_answers_only_for_its_own_shape() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let record = crate::topology::NodeRecord::joining(registration(), 1, true, now);
         let task = ReplicaTask {
             id: ReplicaTaskId::new(),
@@ -717,7 +716,8 @@ mod tests {
     /// its own descriptor back in the same round trip.
     #[test]
     fn a_registration_outcome_still_yields_the_node_record() {
-        let record = crate::topology::NodeRecord::joining(registration(), 1, true, Utc::now());
+        let record =
+            crate::topology::NodeRecord::joining(registration(), 1, true, Timestamp::now());
         let outcome = ClusterOutcome::Registration {
             record: Box::new(record.clone()),
             raft_id: 1,

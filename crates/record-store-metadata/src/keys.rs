@@ -33,7 +33,7 @@ pub(crate) fn version_order_key(record: &ObjectVersionRecord) -> Vec<u8> {
         ObjectVersionRecord::DeleteMarker { marker, .. } => marker.bucket_id,
     };
     let mut out = exact_version_prefix(bucket, record.key());
-    let inverted = u64::MAX - record.created_at().timestamp_micros().max(0) as u64;
+    let inverted = u64::MAX - record.created_at().unix_micros().max(0) as u64;
     out.extend_from_slice(&inverted.to_be_bytes());
     out.extend_from_slice(record.version_id().as_uuid().as_bytes().as_slice());
     out
@@ -41,7 +41,7 @@ pub(crate) fn version_order_key(record: &ObjectVersionRecord) -> Vec<u8> {
 pub(crate) fn multipart_order_key(upload: &MultipartUpload) -> Vec<u8> {
     let mut out = object_key(upload.bucket_id, &upload.key);
     out.push(0);
-    out.extend_from_slice(&(upload.initiated_at.timestamp_micros().max(0) as u64).to_be_bytes());
+    out.extend_from_slice(&(upload.initiated_at.unix_micros().max(0) as u64).to_be_bytes());
     out.extend_from_slice(upload.id.as_uuid().as_bytes().as_slice());
     out
 }

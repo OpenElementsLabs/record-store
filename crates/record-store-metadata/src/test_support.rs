@@ -2,11 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, Checksum, CorsConfiguration, CorsMethod,
-    CorsPattern, CorsRule, ETag, ObjectId, ObjectKey, ObjectMetadata, OrganizationId, VersionId,
-    VersioningState,
+    CorsPattern, CorsRule, ETag, ObjectId, ObjectKey, ObjectMetadata, OrganizationId, Timestamp,
+    VersionId, VersioningState,
 };
 
 pub(crate) fn bucket(name: &str) -> Bucket {
@@ -14,7 +13,7 @@ pub(crate) fn bucket(name: &str) -> Bucket {
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new(name).expect("bucket"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -24,7 +23,7 @@ pub(crate) fn bucket(name: &str) -> Bucket {
     }
 }
 pub(crate) fn object(bucket: BucketId, key: &str, size: u64) -> ObjectMetadata {
-    let now = Utc::now();
+    let now = Timestamp::now();
     ObjectMetadata {
         id: ObjectId::new(),
         bucket_id: bucket,
@@ -84,7 +83,7 @@ pub(crate) fn upload(bucket_id: BucketId, key: &str) -> record_store_core::Multi
         content_type: None,
         custom_metadata: BTreeMap::new(),
         object_lock: None,
-        initiated_at: Utc::now(),
+        initiated_at: Timestamp::now(),
         state: record_store_core::MultipartUploadState::Active,
     }
 }
@@ -103,6 +102,6 @@ pub(crate) fn part(
         checksum: Checksum::sha256([number as u8; 32]),
         payload_format: record_store_core::PayloadFormat::Plaintext,
         etag: ETag::from_md5([number as u8; 16]),
-        modified_at: Utc::now(),
+        modified_at: Timestamp::now(),
     }
 }

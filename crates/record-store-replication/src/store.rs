@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::{Digest as _, Md5};
 use record_store_cluster::{
@@ -19,7 +18,8 @@ use record_store_cluster::{
 use record_store_consensus::ClusterWrite;
 use record_store_core::{
     CoreError, DurabilityProfile, ETag, MultipartUploadState, ObjectId, ObjectMetadata,
-    ObjectVersionRecord, PayloadFormat, ReplicationProfile, UploadedPart, VersionId, WriteOrigin,
+    ObjectVersionRecord, PayloadFormat, ReplicationProfile, Timestamp, UploadedPart, VersionId,
+    WriteOrigin,
 };
 use record_store_metadata::{
     DeleteObjectResult, MetadataCommand, MetadataError, NewDeleteMarker, ObjectCommitResult,
@@ -178,7 +178,7 @@ impl DistributedObjectStore {
             });
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let replicas = outcome
             .durable_devices
             .iter()
@@ -332,7 +332,7 @@ impl DistributedObjectStore {
             .context
             .commit(ClusterWrite::cluster(ClusterCommand::DeletePlacement {
                 object_id,
-                at: Utc::now(),
+                at: Timestamp::now(),
             }))
             .await
         {
@@ -389,7 +389,7 @@ impl DistributedObjectStore {
             ReplicaTaskKind::Repair,
             ReplicaTaskPriority::classify(ReplicaTaskKind::Repair, healthy, desired),
             placement.size,
-            Utc::now(),
+            Timestamp::now(),
         )
         .with_target(Some(target));
         if let Err(error) = self
@@ -470,7 +470,7 @@ impl ObjectStore for DistributedObjectStore {
             });
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let metadata = ObjectMetadata {
             id: object_id,
             bucket_id: request.bucket_id,
@@ -563,7 +563,7 @@ impl ObjectStore for DistributedObjectStore {
             checksum: outcome.checksum.clone(),
             payload_format: self.settings.payload_format,
             etag: outcome.etag,
-            modified_at: Utc::now(),
+            modified_at: Timestamp::now(),
         };
         let response = match self
             .propose(ClusterWrite::batch([
@@ -720,7 +720,7 @@ impl ObjectStore for DistributedObjectStore {
         let (outcome, placement) = self
             .stream_payload(storage_class, object_id, Some(total), upload_stream(body))
             .await?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let metadata = ObjectMetadata {
             id: object_id,
             bucket_id: persisted.bucket_id,
@@ -1037,7 +1037,7 @@ mod tests {
         ClusterStore, ConsensusSettings, MetadataConsensus, ReplicatedClusterStore,
         ReplicatedMetadataRepository,
     };
-    use record_store_core::{Checksum, ClusterId, DeviceId, NodeId, ObjectId};
+    use record_store_core::{Checksum, ClusterId, DeviceId, NodeId, ObjectId, SignedDuration};
     use record_store_rpc::{
         ConsensusNetwork, PeerHeaders, PeerPool, ReplicaTarget, ReplicaTransport, RpcClientError,
         RpcClientSettings, TlsSettings, TransferExpectation, TransferStream,
@@ -1157,7 +1157,7 @@ mod tests {
                         identity: ClusterIdentity {
                             cluster_id: ClusterId::new(),
                             cluster_format_version: record_store_cluster::CLUSTER_FORMAT_VERSION,
-                            created_at: Utc::now(),
+                            created_at: Timestamp::now(),
                             recovery_generation: 0,
                             recovery_id: None,
                             recovered_at: None,
@@ -1249,9 +1249,9 @@ mod tests {
                     self.device_id,
                     size,
                     checksum,
-                    Utc::now(),
+                    Timestamp::now(),
                 )],
-                Utc::now(),
+                Timestamp::now(),
             );
             self.context
                 .commit(ClusterWrite::cluster(ClusterCommand::PutPlacement {
@@ -1286,7 +1286,7 @@ mod tests {
             64,
             // Zero grace: the payload qualifies as an orphan on age alone, so
             // only the barrier stands between it and deletion.
-            chrono::TimeDelta::zero(),
+            SignedDuration::ZERO,
         )
         .await
         .expect("the pass runs rather than failing");
@@ -1309,7 +1309,7 @@ mod tests {
             &fixture.context,
             PayloadFormat::Plaintext,
             64,
-            chrono::TimeDelta::zero(),
+            SignedDuration::ZERO,
         )
         .await
         .expect("reconcile");

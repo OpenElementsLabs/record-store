@@ -259,8 +259,7 @@ impl DecommissionSafety {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use record_store_core::{Checksum, ClusterId};
+    use record_store_core::{Checksum, ClusterId, Timestamp};
 
     use super::*;
     use crate::{
@@ -293,16 +292,16 @@ mod tests {
             },
             devices: Vec::new(),
             activity: NodeActivity::default(),
-            joined_at: Utc::now(),
-            started_at: Utc::now(),
-            last_heartbeat_at: Some(Utc::now()),
-            state_changed_at: Utc::now(),
+            joined_at: Timestamp::now(),
+            started_at: Timestamp::now(),
+            last_heartbeat_at: Some(Timestamp::now()),
+            state_changed_at: Timestamp::now(),
             state_reason: None,
         }
     }
 
     fn placement(nodes: &[NodeId], desired: u8) -> PayloadPlacement {
-        let now = Utc::now();
+        let now = Timestamp::now();
         PayloadPlacement::new(
             ObjectId::new(),
             100,

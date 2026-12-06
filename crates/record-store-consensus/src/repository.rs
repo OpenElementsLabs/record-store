@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use record_store_cluster::{
     ClusterCatalogError, ClusterCommand, ClusterConfig, ClusterIdentity, ClusterOutcome,
     ClusterTopology, ClusterUsage, JoinToken, NodeCredential, NodeRecord, PayloadPlacement,
@@ -18,8 +17,8 @@ use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, ClusterOperationId, CorsConfiguration, JoinTokenId,
     LifecycleRule, LifecycleRuleId, MultipartUpload, MutationEvent, NodeCredentialId, NodeId,
     ObjectId, ObjectKey, ObjectLockConfiguration, ObjectLockState, ObjectMetadata,
-    ObjectVersionRecord, PartNumber, ReplicaTaskId, StorageUsage, UploadId, UploadedPart,
-    VersionId, VersioningState, WriteOrigin,
+    ObjectVersionRecord, PartNumber, ReplicaTaskId, StorageUsage, Timestamp, UploadId,
+    UploadedPart, VersionId, VersioningState, WriteOrigin,
 };
 use record_store_metadata::{
     DeleteObjectResult, DeleteVersionResult, ListMultipartUploadsRequest,
@@ -157,7 +156,7 @@ impl MetadataRepository for ReplicatedMetadataRepository {
     async fn delete_bucket(&self, name: &BucketName) -> Result<Bucket, MetadataError> {
         self.propose(MetadataCommand::DeleteBucket {
             name: name.clone(),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?
         .into_bucket()
@@ -391,7 +390,7 @@ impl MetadataRepository for ReplicatedMetadataRepository {
     ) -> Result<MultipartCleanupResult, MetadataError> {
         self.propose(MetadataCommand::AbortMultipartUpload {
             upload_id: id,
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await?
         .into_multipart_cleanup()
@@ -553,7 +552,7 @@ pub trait ClusterStore: Send + Sync {
     async fn purgeable_tombstones(
         &self,
         retention_hours: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<ObjectId>, ClusterCatalogError>;
 
@@ -733,7 +732,7 @@ impl ClusterStore for ReplicatedClusterStore {
     async fn purgeable_tombstones(
         &self,
         retention_hours: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<ObjectId>, ClusterCatalogError> {
         self.local
@@ -904,7 +903,7 @@ impl ClusterStore for LocalClusterStore {
     async fn purgeable_tombstones(
         &self,
         retention_hours: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<ObjectId>, ClusterCatalogError> {
         self.catalog
@@ -973,7 +972,6 @@ impl ClusterStore for LocalClusterStore {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use record_store_cluster::{
         ClusterConfig, ClusterIdentity, FailureDomain, NodeCapacity, NodeRegistration,
         NodeVersions, StorageClass,
@@ -1003,8 +1001,8 @@ mod tests {
             etag: record_store_core::ETag::from_md5([9_u8; 16]),
             content_type: None,
             custom_metadata: Default::default(),
-            created_at: Utc::now(),
-            modified_at: Utc::now(),
+            created_at: Timestamp::now(),
+            modified_at: Timestamp::now(),
         }
     }
 
@@ -1013,7 +1011,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new(name).expect("bucket name"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,
@@ -1088,8 +1086,8 @@ mod tests {
             etag: record_store_core::ETag::from_md5([9_u8; 16]),
             content_type: None,
             custom_metadata: Default::default(),
-            created_at: Utc::now(),
-            modified_at: Utc::now(),
+            created_at: Timestamp::now(),
+            modified_at: Timestamp::now(),
         };
         repository
             .put_object(&metadata, None, WriteOrigin::Direct)
@@ -1121,7 +1119,7 @@ mod tests {
                 identity: ClusterIdentity {
                     cluster_id: ClusterId::new(),
                     cluster_format_version: record_store_cluster::CLUSTER_FORMAT_VERSION,
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                     recovery_generation: 0,
                     recovery_id: None,
                     recovered_at: None,
@@ -1144,9 +1142,9 @@ mod tests {
                     failure_domain: FailureDomain::default(),
                     capacity: NodeCapacity::default(),
                     devices: Vec::new(),
-                    started_at: Utc::now(),
+                    started_at: Timestamp::now(),
                 }),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("register");
@@ -1194,7 +1192,7 @@ mod tests {
                 node_id,
                 state: record_store_cluster::NodeState::Draining,
                 reason: None,
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await;
         let Err(error) = result else {
@@ -1223,7 +1221,7 @@ mod tests {
                 identity: ClusterIdentity {
                     cluster_id: ClusterId::new(),
                     cluster_format_version: record_store_cluster::CLUSTER_FORMAT_VERSION,
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                     recovery_generation: 0,
                     recovery_id: None,
                     recovered_at: None,
@@ -1241,7 +1239,7 @@ mod tests {
                     node_id: NodeId::new(),
                     state: record_store_cluster::NodeState::Draining,
                     reason: None,
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 })
                 .await,
             Err(ClusterCatalogError::NodeNotFound(_))
@@ -1376,7 +1374,7 @@ mod tests {
                 record.id,
                 &key,
                 first.version_id,
-                LockRelease::new(chrono::Utc::now(), 5),
+                LockRelease::new(Timestamp::now(), 5),
             )
             .await
             .expect("delete version");
@@ -1398,7 +1396,7 @@ mod tests {
             content_type: None,
             custom_metadata: Default::default(),
             object_lock: None,
-            initiated_at: Utc::now(),
+            initiated_at: Timestamp::now(),
             state: record_store_core::MultipartUploadState::Active,
         };
         repository
@@ -1421,7 +1419,7 @@ mod tests {
             checksum: record_store_core::Checksum::sha256([1_u8; 32]),
             payload_format: record_store_core::PayloadFormat::Plaintext,
             etag: record_store_core::ETag::from_md5([1_u8; 16]),
-            modified_at: Utc::now(),
+            modified_at: Timestamp::now(),
         };
         repository
             .put_multipart_part(&part)
@@ -1480,8 +1478,8 @@ mod tests {
             enabled: true,
             expiration: Some(record_store_core::ExpirationDays::new(7).expect("days")),
             noncurrent_version_expiration: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         repository
             .put_lifecycle_rule(&rule)

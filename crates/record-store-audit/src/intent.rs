@@ -26,8 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
-use record_store_core::AuditEventId;
+use record_store_core::{AuditEventId, Timestamp};
 
 use crate::{AuditEvent, AuditResult};
 
@@ -61,7 +60,7 @@ pub fn intent_event(
 ) -> AuditEvent {
     AuditEvent {
         event_id: AuditEventId::new(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         request_id,
         principal,
         credential_id,
@@ -83,7 +82,7 @@ pub fn outcome_event(intent: &AuditEvent, result: AuditResult) -> AuditEvent {
     metadata.insert(INTENT_EVENT_ID.to_owned(), intent.event_id.to_string());
     AuditEvent {
         event_id: AuditEventId::new(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         result,
         metadata,
         ..intent.clone()

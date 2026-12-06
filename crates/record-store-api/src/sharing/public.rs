@@ -18,8 +18,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
-use record_store_core::PreviewKind;
+use record_store_core::{PreviewKind, Timestamp};
 use record_store_sharing::{
     CapabilityToken, EmbedDisposition, RateDecision, ShareLookup, UnlockFailure,
 };
@@ -65,7 +64,7 @@ pub(crate) async fn public_share_descriptor(
         state.sharing_metrics.share_denied();
         return Err(share_unavailable(request_id));
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let lookup = sharing
         .service()
         .look_up_share(&token, ticket, client, now)
@@ -106,7 +105,7 @@ pub(crate) async fn public_share_unlock(
         state.sharing_metrics.share_denied();
         return Err(share_unavailable(request_id));
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let outcome = sharing
         .service()
         .unlock_share(&token, &body.password, client, now)
@@ -114,7 +113,7 @@ pub(crate) async fn public_share_unlock(
         .map_err(|error| sharing_to_api_error(&error, request_id.clone()))?;
     match outcome {
         Ok(ticket) => {
-            let seconds = sharing.service().policy().unlock_lifetime.num_seconds();
+            let seconds = sharing.service().policy().unlock_lifetime.as_secs();
             Ok(private_json(Json(UnlockResponse {
                 ticket: ticket.into_string(),
                 expires_in_seconds: seconds,
@@ -176,7 +175,7 @@ pub(crate) async fn public_share_content(
     let ticket = headers
         .get("x-record-store-share-ticket")
         .and_then(|value| value.to_str().ok());
-    let now = Utc::now();
+    let now = Timestamp::now();
     let authorized = sharing
         .service()
         .authorize_share_access(&token, ticket, query.download, client, now)
@@ -280,7 +279,7 @@ pub(crate) async fn public_embed_content(
         state.sharing_metrics.embed_denied();
         return Err(embed_unavailable(request_id));
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let authorized = sharing
         .service()
         .authorize_embed_access(&token, presented_origin, client, now)
@@ -390,7 +389,7 @@ pub(crate) async fn public_embed_preflight(
     let Some(token) = CapabilityToken::parse(&token) else {
         return Err(embed_unavailable(request_id));
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let authorized = sharing
         .service()
         .authorize_embed_access(&token, presented_origin, client, now)

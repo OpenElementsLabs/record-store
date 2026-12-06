@@ -9,6 +9,7 @@ use tracing::error;
 
 use crate::error::{ApiError, internal_service_error};
 use crate::*;
+use record_store_core::Timestamp;
 
 /// Everything both metric representations are built from.
 ///
@@ -235,7 +236,7 @@ pub(crate) async fn gather_metrics(
         ..CapabilityMetrics::default()
     };
     if let Some(sharing) = &state.sharing {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         match sharing.service().store().list_shares().await {
             Ok(links) => {
                 sharing_metrics.share_links_active = links

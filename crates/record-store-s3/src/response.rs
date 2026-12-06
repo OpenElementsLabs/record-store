@@ -10,10 +10,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use record_store_core::{
-    BucketName, ByteRange, ObjectKey, ObjectLockState, ObjectMetadata, Retention, VersionId,
+    BucketName, ByteRange, ObjectKey, ObjectLockState, ObjectMetadata, Retention, Timestamp,
+    VersionId,
 };
 use record_store_service::ServiceGetResult;
 use serde::Serialize;
@@ -98,9 +98,7 @@ pub(crate) fn evaluate_conditions(
         }
     } else if let Some(value) = headers.get(header::IF_UNMODIFIED_SINCE) {
         let value = value.to_str().map_err(|_| S3ErrorKind::InvalidRequest)?;
-        let time = DateTime::parse_from_rfc2822(value)
-            .map_err(|_| S3ErrorKind::InvalidRequest)?
-            .with_timezone(&Utc);
+        let time = Timestamp::parse_http_date(value).map_err(|_| S3ErrorKind::InvalidRequest)?;
         if metadata.modified_at > time {
             return Err(S3ErrorKind::PreconditionFailed);
         }
@@ -112,9 +110,7 @@ pub(crate) fn evaluate_conditions(
         }
     } else if let Some(value) = headers.get(header::IF_MODIFIED_SINCE) {
         let value = value.to_str().map_err(|_| S3ErrorKind::InvalidRequest)?;
-        let time = DateTime::parse_from_rfc2822(value)
-            .map_err(|_| S3ErrorKind::InvalidRequest)?
-            .with_timezone(&Utc);
+        let time = Timestamp::parse_http_date(value).map_err(|_| S3ErrorKind::InvalidRequest)?;
         if metadata.modified_at <= time {
             return Ok(ConditionalOutcome::NotModified);
         }
@@ -138,10 +134,7 @@ pub(crate) fn apply_object_headers(
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
     insert_etag(response, metadata);
-    let modified = metadata
-        .modified_at
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
+    let modified = metadata.modified_at.to_http_date();
     if let Ok(value) = HeaderValue::from_str(&modified) {
         response.headers_mut().insert(header::LAST_MODIFIED, value);
     }

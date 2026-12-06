@@ -7,35 +7,28 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
 use futures_util::StreamExt;
 use record_store_audit::export::{
     EXPORT_PAGE_SIZE, ExportFormat, ExportRange, csv_header, export_stream,
 };
 use record_store_audit::{AuditEvent, AuditRepository, AuditResult, RedbAuditRepository};
-use record_store_core::AuditEventId;
+use record_store_core::{AuditEventId, SignedDuration, Timestamp, time};
 
 /// Writes `count` events one second apart, oldest first, and returns the base
 /// instant so a caller can name range bounds that line up with them exactly.
-async fn store_with(
-    count: usize,
-) -> (
-    tempfile::TempDir,
-    Arc<dyn AuditRepository>,
-    chrono::DateTime<Utc>,
-) {
+async fn store_with(count: usize) -> (tempfile::TempDir, Arc<dyn AuditRepository>, Timestamp) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let repository = Arc::new(
         RedbAuditRepository::open(directory.path().join("audit.redb"))
             .await
             .expect("open audit"),
     );
-    let base = Utc::now() - Duration::days(1);
+    let base = Timestamp::now() - time::days(1);
     for index in 0..count {
         repository
             .append(&AuditEvent {
                 event_id: AuditEventId::new(),
-                timestamp: base + Duration::seconds(index as i64),
+                timestamp: base + SignedDuration::from_secs(index as i64),
                 request_id: Some(format!("req-{index}")),
                 principal: "service_account:exporter".into(),
                 credential_id: None,
@@ -59,8 +52,8 @@ async fn collect(
     page_size: usize,
 ) -> Vec<u8> {
     let range = ExportRange::new(
-        Utc::now() - Duration::days(2),
-        Utc::now() + Duration::days(1),
+        Timestamp::now() - time::days(2),
+        Timestamp::now() + time::days(1),
     )
     .expect("range");
     let mut stream = Box::pin(export_stream(repository, range, format, page_size));
@@ -154,8 +147,11 @@ async fn the_page_size_does_not_change_the_output() {
 #[tokio::test]
 async fn only_records_inside_the_range_are_exported() {
     let (_directory, repository, base) = store_with(100).await;
-    let range = ExportRange::new(base + Duration::seconds(10), base + Duration::seconds(20))
-        .expect("range");
+    let range = ExportRange::new(
+        base + SignedDuration::from_secs(10),
+        base + SignedDuration::from_secs(20),
+    )
+    .expect("range");
     let mut stream = Box::pin(export_stream(repository, range, ExportFormat::Json, 4));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -183,8 +179,8 @@ async fn only_records_inside_the_range_are_exported() {
 async fn the_export_arrives_in_chunks_rather_than_all_at_once() {
     let (_directory, repository, _base) = store_with(300).await;
     let range = ExportRange::new(
-        Utc::now() - Duration::days(2),
-        Utc::now() + Duration::days(1),
+        Timestamp::now() - time::days(2),
+        Timestamp::now() + time::days(1),
     )
     .expect("range");
     let mut stream = Box::pin(export_stream(repository, range, ExportFormat::Json, 10));
@@ -260,7 +256,7 @@ async fn indexes_in(repository: Arc<dyn AuditRepository>, range: ExportRange) ->
 #[tokio::test]
 async fn adjacent_ranges_tile_without_overlap_or_gap() {
     let (_directory, repository, base) = store_with(60).await;
-    let boundary = base + Duration::seconds(25);
+    let boundary = base + SignedDuration::from_secs(25);
 
     let first = indexes_in(
         Arc::clone(&repository),
@@ -269,7 +265,7 @@ async fn adjacent_ranges_tile_without_overlap_or_gap() {
     .await;
     let second = indexes_in(
         Arc::clone(&repository),
-        ExportRange::new(boundary, base + Duration::seconds(60)).expect("range"),
+        ExportRange::new(boundary, base + SignedDuration::from_secs(60)).expect("range"),
     )
     .await;
 
@@ -293,7 +289,7 @@ async fn a_record_on_the_upper_bound_is_excluded() {
     let (_directory, repository, base) = store_with(10).await;
     let indexes = indexes_in(
         Arc::clone(&repository),
-        ExportRange::new(base, base + Duration::seconds(5)).expect("range"),
+        ExportRange::new(base, base + SignedDuration::from_secs(5)).expect("range"),
     )
     .await;
     assert_eq!(indexes, vec![0, 1, 2, 3, 4], "index 5 sits on the bound");

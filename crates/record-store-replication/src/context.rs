@@ -6,7 +6,7 @@ use record_store_cluster::{
     ClusterConfig, ClusterTopology, PayloadPlacement, PlacementPolicy, StorageClass,
 };
 use record_store_consensus::{ClusterStore, ClusterWrite, ConsensusError, MetadataConsensus};
-use record_store_core::{DeviceId, NodeId, ObjectId};
+use record_store_core::{DeviceId, NodeId, ObjectId, Timestamp};
 use record_store_metadata::MetadataRepository;
 use record_store_rpc::{ReplicaTarget, ReplicaTransport};
 use record_store_storage::{DeviceStore, StorageError};
@@ -168,7 +168,7 @@ impl ClusterContext {
                 task_id,
                 node_id,
                 lease_seconds,
-                at: chrono::Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .map_err(|error| StorageError::ClusterUnavailable(error.to_string()))?;

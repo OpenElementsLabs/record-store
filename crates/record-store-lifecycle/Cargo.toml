@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 record-store-audit = { path = "../record-store-audit" }
 record-store-core = { path = "../record-store-core" }
 record-store-metadata = { path = "../record-store-metadata" }

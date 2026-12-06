@@ -40,8 +40,7 @@ pub const fn pinned_version(target: &CapabilityTarget) -> Option<VersionId> {
 #[cfg(test)]
 mod tests {
 
-    use chrono::Utc;
-    use record_store_core::VersionId;
+    use record_store_core::{Timestamp, VersionId};
 
     use super::*;
     use crate::test_support::*;
@@ -49,7 +48,7 @@ mod tests {
     #[tokio::test]
     async fn labels_are_validated_rather_than_stored_as_typed() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for label in ["", "   ", "with\u{0}control"] {
             let mut request = share_request();
             request.label = label.to_owned();
@@ -67,7 +66,7 @@ mod tests {
     #[tokio::test]
     async fn a_pinned_share_records_the_exact_version_it_was_created_for() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let version = VersionId::new();
         let mut request = share_request();
         request.version = VersionMode::Pinned {

@@ -12,7 +12,7 @@ use axum::http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use record_store_audit::{AuditRepository, RedbAuditRepository};
 use record_store_auth::CredentialManager;
-use record_store_core::OrganizationId;
+use record_store_core::{OrganizationId, Timestamp};
 use record_store_events::{EventRepository, RedbEventRepository};
 use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
 use record_store_service::{ObjectLockLimits, ServiceLimits, Services};
@@ -265,15 +265,16 @@ pub(crate) async fn put_typed_object(
 // rather than pretending the call succeeded.
 // ---------------------------------------------------------------------------
 
-use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::error::{NetworkError, RPCError, RaftError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory};
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
 use record_store_consensus::{
     ConsensusSettings, MemberId, MemberNode, MetadataConsensus, RecordStoreTypeConfig,
-    ReplicatedClusterStore, ReplicatedMetadataRepository,
+    ReplicatedClusterStore, ReplicatedMetadataRepository, SnapshotData,
 };
 use record_store_core::{Checksum, NodeId, ObjectId};
 use record_store_replication::{
@@ -298,16 +299,21 @@ impl RaftNetwork<RecordStoreTypeConfig> for NoPeer {
         &mut self,
         _request: AppendEntriesRequest<RecordStoreTypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>>
-    {
+    ) -> Result<
+        AppendEntriesResponse<RecordStoreTypeConfig>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig>>,
+    > {
         Err(RPCError::Unreachable(Unreachable::new(&no_peers())))
     }
 
     async fn vote(
         &mut self,
-        _request: VoteRequest<MemberId>,
+        _request: VoteRequest<RecordStoreTypeConfig>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>> {
+    ) -> Result<
+        VoteResponse<RecordStoreTypeConfig>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig>>,
+    > {
         Err(RPCError::Unreachable(Unreachable::new(&no_peers())))
     }
 
@@ -316,18 +322,18 @@ impl RaftNetwork<RecordStoreTypeConfig> for NoPeer {
         _request: InstallSnapshotRequest<RecordStoreTypeConfig>,
         _option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<MemberId>,
-        RPCError<MemberId, MemberNode, RaftError<MemberId, InstallSnapshotError>>,
+        InstallSnapshotResponse<RecordStoreTypeConfig>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig, InstallSnapshotError>>,
     > {
         Err(RPCError::Network(NetworkError::new(&no_peers())))
     }
 }
 
 impl RaftNetworkFactory<RecordStoreTypeConfig> for UnreachablePeers {
-    type Network = NoPeer;
+    type Network = Adapter<RecordStoreTypeConfig, NoPeer, SnapshotData>;
 
     async fn new_client(&mut self, _target: MemberId, _node: &MemberNode) -> Self::Network {
-        NoPeer
+        NoPeer.into_v2()
     }
 }
 
@@ -465,7 +471,7 @@ pub(crate) async fn clustered_api() -> (TempDir, Router) {
             identity: record_store_cluster::ClusterIdentity {
                 cluster_id: record_store_core::ClusterId::new(),
                 cluster_format_version: record_store_cluster::CLUSTER_FORMAT_VERSION,
-                created_at: chrono::Utc::now(),
+                created_at: Timestamp::now(),
                 recovery_generation: 0,
                 recovery_id: None,
                 recovered_at: None,
@@ -487,9 +493,9 @@ pub(crate) async fn clustered_api() -> (TempDir, Router) {
                 failure_domain: record_store_cluster::FailureDomain::default(),
                 capacity: record_store_cluster::NodeCapacity::default(),
                 devices: Vec::new(),
-                started_at: chrono::Utc::now(),
+                started_at: Timestamp::now(),
             }),
-            at: chrono::Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("register this node");

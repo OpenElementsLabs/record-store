@@ -1,9 +1,4 @@
 //! Consensus behaviour tests using an in-process transport.
-#![expect(
-    clippy::result_large_err,
-    reason = "the consensus network trait fixes the error type"
-)]
-
 //!
 //! The transport is deliberately simple so the tests exercise the real
 //! consensus engine, the real durable log, and the real state machine, while
@@ -16,15 +11,15 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Utc;
 use openraft::{
-    RaftNetwork, RaftNetworkFactory,
+    RaftNetworkFactory,
     error::{RPCError, RaftError, Unreachable},
     network::RPCOption,
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+};
+use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
 use record_store_cluster::{
     ClusterCommand, ClusterConfig, ClusterHealth, ClusterIdentity, ClusterOutcome, FailureDomain,
@@ -33,10 +28,10 @@ use record_store_cluster::{
 use record_store_consensus::{
     ClusterWrite, ClusterWriteResponse, ConsensusError, ConsensusSettings, LeaderForwarder,
     MemberId, MemberNode, MetadataConsensus, RecordStoreTypeConfig, RecoveryError, RecoveryIntent,
-    SnapshotHealth,
+    SnapshotData, SnapshotHealth,
 };
 use record_store_core::{
-    Bucket, BucketName, BucketQuota, ClusterId, NodeId, OrganizationId, VersioningState,
+    Bucket, BucketName, BucketQuota, ClusterId, NodeId, OrganizationId, Timestamp, VersioningState,
 };
 use record_store_metadata::{MetadataCommand, MetadataRepository};
 
@@ -82,13 +77,16 @@ impl Connection {
     fn unreachable<E: std::error::Error + 'static>(
         &self,
         error: E,
-    ) -> RPCError<MemberId, MemberNode, RaftError<MemberId>> {
+    ) -> RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig>> {
         RPCError::Unreachable(Unreachable::new(&error))
     }
 
     fn resolve(
         &self,
-    ) -> Result<Arc<MetadataConsensus>, RPCError<MemberId, MemberNode, RaftError<MemberId>>> {
+    ) -> Result<
+        Arc<MetadataConsensus>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig>>,
+    > {
         if self.router.blocked(self.target) {
             return Err(self.unreachable(std::io::Error::other("network partition")));
         }
@@ -103,8 +101,10 @@ impl RaftNetwork<RecordStoreTypeConfig> for Connection {
         &mut self,
         request: AppendEntriesRequest<RecordStoreTypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>>
-    {
+    ) -> Result<
+        AppendEntriesResponse<RecordStoreTypeConfig>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig>>,
+    > {
         let peer = self.resolve()?;
         peer.handle_append_entries(request)
             .await
@@ -116,8 +116,8 @@ impl RaftNetwork<RecordStoreTypeConfig> for Connection {
         request: InstallSnapshotRequest<RecordStoreTypeConfig>,
         _option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<MemberId>,
-        RPCError<MemberId, MemberNode, RaftError<MemberId, openraft::error::InstallSnapshotError>>,
+        InstallSnapshotResponse<RecordStoreTypeConfig>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig, InstallSnapshotError>>,
     > {
         let peer = if self.router.blocked(self.target) {
             None
@@ -138,9 +138,12 @@ impl RaftNetwork<RecordStoreTypeConfig> for Connection {
 
     async fn vote(
         &mut self,
-        request: VoteRequest<MemberId>,
+        request: VoteRequest<RecordStoreTypeConfig>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>> {
+    ) -> Result<
+        VoteResponse<RecordStoreTypeConfig>,
+        RPCError<RecordStoreTypeConfig, RaftError<RecordStoreTypeConfig>>,
+    > {
         let peer = self.resolve()?;
         peer.handle_vote(request)
             .await
@@ -149,13 +152,14 @@ impl RaftNetwork<RecordStoreTypeConfig> for Connection {
 }
 
 impl RaftNetworkFactory<RecordStoreTypeConfig> for Router {
-    type Network = Connection;
+    type Network = Adapter<RecordStoreTypeConfig, Connection, SnapshotData>;
 
     async fn new_client(&mut self, target: MemberId, _node: &MemberNode) -> Self::Network {
         Connection {
             router: self.clone(),
             target,
         }
+        .into_v2()
     }
 }
 
@@ -317,7 +321,7 @@ fn identity() -> ClusterIdentity {
     ClusterIdentity {
         cluster_id: ClusterId::new(),
         cluster_format_version: record_store_cluster::CLUSTER_FORMAT_VERSION,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         recovery_generation: 0,
         recovery_id: None,
         recovered_at: None,
@@ -329,7 +333,7 @@ fn bucket(name: &str) -> Bucket {
         id: record_store_core::BucketId::new(),
         organization_id: OrganizationId::from_uuid(uuid::Uuid::from_u128(1)),
         name: BucketName::new(name).expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -355,7 +359,7 @@ fn registration() -> NodeRegistration {
             temporary_bytes: 0,
         },
         devices: Vec::new(),
-        started_at: Utc::now(),
+        started_at: Timestamp::now(),
     }
 }
 
@@ -484,7 +488,7 @@ async fn a_read_barrier_makes_a_leader_commit_visible_to_a_follower_immediately(
     leader
         .write(ClusterWrite::cluster(ClusterCommand::RegisterNode {
             registration: Box::new(node),
-            at: Utc::now(),
+            at: Timestamp::now(),
         }))
         .await
         .expect("register the joining node");
@@ -807,7 +811,7 @@ async fn snapshots_compact_the_log_and_transfer_to_a_new_member() {
         leader
             .write(ClusterWrite::cluster(ClusterCommand::RegisterNode {
                 registration: Box::new(registration()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             }))
             .await
             .unwrap_or_else(|error| panic!("register node {index}: {error}"));
@@ -859,7 +863,7 @@ async fn cluster_and_object_metadata_commit_together() {
     let outcome = leader
         .write(ClusterWrite::cluster(ClusterCommand::RegisterNode {
             registration: Box::new(registration()),
-            at: Utc::now(),
+            at: Timestamp::now(),
         }))
         .await
         .expect("register node")

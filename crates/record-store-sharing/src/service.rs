@@ -1,5 +1,4 @@
-use chrono::{DateTime, Utc};
-use record_store_core::{EmbedLinkId, PreviewKind, ShareLinkId};
+use record_store_core::{EmbedLinkId, PreviewKind, ShareLinkId, Timestamp, time};
 
 use crate::support::validated_label;
 use crate::*;
@@ -52,7 +51,7 @@ impl SharingService {
     pub async fn create_share(
         &self,
         request: CreateShareRequest,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<IssuedCapability<ShareLink>, SharingError> {
         if !self.policy.shares_enabled {
             return Err(SharingError::PolicyRefused(
@@ -112,7 +111,7 @@ impl SharingService {
     pub async fn create_embed(
         &self,
         request: CreateEmbedRequest,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<IssuedCapability<EmbedLink>, SharingError> {
         if !self.policy.embeds_enabled {
             return Err(SharingError::PolicyRefused(
@@ -188,8 +187,8 @@ impl SharingService {
         request: CreateEmbedRequest,
         allowed_origins: Vec<AllowedOrigin>,
         content_type: String,
-        expires_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
     ) -> Result<IssuedCapability<EmbedLink>, SharingError> {
         let token = CapabilityToken::generate()?;
         let link = EmbedLink {
@@ -227,7 +226,7 @@ impl SharingService {
         token: &CapabilityToken,
         ticket: Option<&str>,
         client: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<ShareLookup, SharingError> {
         let Some(link) = self.store.resolve_share(token.digest()).await? else {
             // An unknown token is the signal that someone is guessing, so the
@@ -259,7 +258,7 @@ impl SharingService {
         token: &CapabilityToken,
         password: &str,
         client: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<UnlockTicket, UnlockFailure>, SharingError> {
         let Some(link) = self.store.resolve_share(token.digest()).await? else {
             let _ = self.token_probes.check(client.to_owned());
@@ -306,7 +305,7 @@ impl SharingService {
         ticket: Option<&str>,
         wants_download: bool,
         client: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<ShareLink, AccessDenial>, SharingError> {
         let Some(link) = self.store.resolve_share(token.digest()).await? else {
             let decision = self.token_probes.check(client.to_owned());
@@ -354,7 +353,7 @@ impl SharingService {
         token: &CapabilityToken,
         presented_origin: Option<&str>,
         client: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<(EmbedLink, OriginDecision), AccessDenial>, SharingError> {
         let Some(link) = self.store.resolve_embed(token.digest()).await? else {
             let decision = self.token_probes.check(client.to_owned());
@@ -386,7 +385,7 @@ impl SharingService {
     pub async fn revoke_share(
         &self,
         id: ShareLinkId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<ShareLink>, SharingError> {
         self.store.revoke_share(id, now).await
     }
@@ -395,7 +394,7 @@ impl SharingService {
     pub async fn revoke_embed(
         &self,
         id: EmbedLinkId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<EmbedLink>, SharingError> {
         self.store.revoke_embed(id, now).await
     }
@@ -405,7 +404,7 @@ impl SharingService {
         &self,
         id: EmbedLinkId,
         origins: &[String],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<EmbedLink>, SharingError> {
         if origins.len() > MAXIMUM_ALLOWED_ORIGINS {
             return Err(SharingError::Invalid(format!(
@@ -421,9 +420,9 @@ impl SharingService {
 
     fn validated_expiry(
         &self,
-        expires_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, SharingError> {
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<Option<Timestamp>, SharingError> {
         match expires_at {
             Some(expiry) if expiry <= now => Err(SharingError::Invalid(
                 "an expiry must be in the future".to_owned(),
@@ -432,7 +431,7 @@ impl SharingService {
                 Some(maximum) if expiry > now + maximum => {
                     Err(SharingError::PolicyRefused(format!(
                         "this deployment allows a lifetime of at most {} days",
-                        maximum.num_days()
+                        time::whole_days(maximum)
                     )))
                 }
                 _ => Ok(Some(expiry)),
@@ -449,8 +448,7 @@ impl SharingService {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::{Duration, Utc};
-    use record_store_core::{BucketId, ObjectKey, ShareLinkId};
+    use record_store_core::{BucketId, ObjectKey, ShareLinkId, SignedDuration, Timestamp};
 
     use super::*;
     use crate::test_support::*;
@@ -458,7 +456,7 @@ mod tests {
     #[tokio::test]
     async fn a_created_share_authorizes_access_and_a_revoked_one_never_does_again() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_share(share_request(), now)
             .await
@@ -490,9 +488,9 @@ mod tests {
     #[tokio::test]
     async fn an_expired_share_stops_working_without_any_administrative_action() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut request = share_request();
-        request.expires_at = Some(now + Duration::hours(1));
+        request.expires_at = Some(now + SignedDuration::from_hours(1));
         let issued = service.create_share(request, now).await.expect("create");
 
         assert!(
@@ -502,7 +500,7 @@ mod tests {
                 .expect("authorize")
                 .is_ok()
         );
-        let later = now + Duration::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         assert_eq!(
             service
                 .authorize_share_access(&issued.token, None, false, "10.0.0.1", later)
@@ -518,7 +516,7 @@ mod tests {
     #[tokio::test]
     async fn an_access_budget_is_a_real_ceiling() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut request = share_request();
         request.maximum_access_count = Some(2);
         let issued = service.create_share(request, now).await.expect("create");
@@ -548,7 +546,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_deliveries_cannot_overspend_an_access_budget() {
         let service = Arc::new(service(SharingPolicy::default()).await);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut request = share_request();
         request.maximum_access_count = Some(5);
         let issued = Arc::new(service.create_share(request, now).await.expect("create"));
@@ -577,7 +575,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_protected_share_discloses_nothing_before_it_is_unlocked() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut request = share_request();
         request.password = Some("open sesame please".to_owned());
         let issued = service.create_share(request, now).await.expect("create");
@@ -638,7 +636,7 @@ mod tests {
         // A ticket for a different share does not open this one.
         let stranger = service
             .tickets
-            .issue(ShareLinkId::new(), now + Duration::hours(1));
+            .issue(ShareLinkId::new(), now + SignedDuration::from_hours(1));
         assert!(matches!(
             service
                 .look_up_share(&issued.token, Some(stranger.as_str()), "10.0.0.1", now)
@@ -651,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn an_unlock_ticket_is_useless_against_a_different_share() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut first = share_request();
         first.password = Some("open sesame please".to_owned());
         let first = service.create_share(first, now).await.expect("create");
@@ -687,7 +685,7 @@ mod tests {
             ..SharingPolicy::default()
         };
         let service = service(policy).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut request = share_request();
         request.password = Some("open sesame please".to_owned());
         let issued = service.create_share(request, now).await.expect("create");
@@ -724,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn a_view_only_share_refuses_download_and_the_reverse() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut request = share_request();
         request.permission = SharePermission::View;
         let view_only = service.create_share(request, now).await.expect("create");
@@ -757,7 +755,7 @@ mod tests {
             ..SharingPolicy::default()
         };
         let service = service(policy).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let stranger = CapabilityToken::generate().expect("token");
 
         for _ in 0..2 {
@@ -787,7 +785,7 @@ mod tests {
             ..SharingPolicy::default()
         };
         let service = service(policy).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_share(share_request(), now)
             .await
@@ -808,7 +806,7 @@ mod tests {
     #[tokio::test]
     async fn embeds_reject_active_content_at_creation() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for content_type in ["text/html", "image/svg+xml", "application/xml"] {
             let error = service
                 .create_embed(embed_request(content_type), now)
@@ -827,7 +825,7 @@ mod tests {
     #[tokio::test]
     async fn an_embed_serves_a_permitted_origin_and_refuses_an_unlisted_one() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_embed(embed_request("image/png"), now)
             .await
@@ -862,7 +860,7 @@ mod tests {
     #[tokio::test]
     async fn an_embed_s_origins_can_be_narrowed_and_every_entry_is_validated() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_embed(embed_request("image/png"), now)
             .await
@@ -893,7 +891,7 @@ mod tests {
     #[tokio::test]
     async fn a_revoked_embed_stops_serving_bytes_immediately() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_embed(embed_request("image/png"), now)
             .await
@@ -917,7 +915,7 @@ mod tests {
     #[tokio::test]
     async fn a_capability_url_can_be_copied_again_by_an_authorized_administrator() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = service
             .create_share(share_request(), now)
             .await
@@ -934,7 +932,7 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_share_is_gone_from_every_index() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let request = share_request();
         let bucket_id = request.bucket_id;
         let key = request.key.clone();
@@ -977,7 +975,7 @@ mod tests {
     #[tokio::test]
     async fn capabilities_are_listed_only_against_their_own_object() {
         let service = service(SharingPolicy::default()).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let bucket_id = BucketId::new();
         for key in ["reports/a.pdf", "reports/a.pdf.backup", "reports/b.pdf"] {
             let mut request = share_request();
