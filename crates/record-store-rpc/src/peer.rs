@@ -407,7 +407,7 @@ mod tests {
     async fn an_incompatible_protocol_is_refused() {
         let verifier = PeerVerifier::new(
             NodeVersions {
-                protocol: ProtocolVersion::new(2, 0),
+                protocol: ProtocolVersion::new(record_store_cluster::PROTOCOL_MAJOR_VERSION + 1, 0),
                 software: "test".into(),
                 storage_format: 1,
                 cluster_format: 1,

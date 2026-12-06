@@ -1,11 +1,10 @@
 //! Durable single-node metadata catalog.
 
-use chrono::{DateTime, Utc};
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, CorsConfiguration, DeleteMarker, LifecycleRule,
     LifecycleRuleId, MultipartUpload, MultipartUploadState, ObjectId, ObjectKey,
     ObjectLockConfiguration, ObjectLockState, ObjectMetadata, ObjectVersionRecord,
-    StorageEventType, UploadId, UploadedPart, VersionId, VersioningState, WriteOrigin,
+    StorageEventType, Timestamp, UploadId, UploadedPart, VersionId, VersioningState, WriteOrigin,
 };
 use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
@@ -37,7 +36,7 @@ pub struct NewDeleteMarker {
     /// Version identifier the marker will be published under.
     pub version_id: VersionId,
     /// Time the marker becomes current.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl NewDeleteMarker {
@@ -46,7 +45,7 @@ impl NewDeleteMarker {
     pub fn generate() -> Self {
         Self {
             version_id: VersionId::new(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 }
@@ -97,7 +96,7 @@ pub enum MetadataCommand {
         /// replayed state. Entries written before this field existed decode as
         /// the epoch, which is visibly wrong rather than quietly divergent.
         #[serde(default)]
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Replace or remove a bucket's Object Lock default retention.
     SetBucketObjectLock {
@@ -192,7 +191,7 @@ pub enum MetadataCommand {
         upload_id: UploadId,
         /// Time the abort event is recorded at. See [`MetadataCommand::DeleteBucket`].
         #[serde(default)]
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     /// Reconcile multipart uploads interrupted mid-completion.
     RecoverMultipartCompletions,
@@ -489,7 +488,7 @@ pub fn apply_command_tx(
                 write,
                 upload_id,
                 true,
-                DateTime::<Utc>::default(),
+                Timestamp::default(),
             )?))
         }
         MetadataCommand::AbortMultipartUpload { upload_id, at } => Ok(
@@ -585,7 +584,7 @@ pub(crate) fn create_bucket_tx(
 pub(crate) fn delete_bucket_tx(
     write: &redb::WriteTransaction,
     name: &BucketName,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> Result<Bucket, MetadataError> {
     let bucket: Bucket = {
         let table = write
@@ -998,7 +997,7 @@ pub(crate) fn delete_object_version_tx(
 fn assert_unlocked(
     write: &redb::WriteTransaction,
     record: &ObjectVersionRecord,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> Result<(), MetadataError> {
     match read_object_lock(write, record.version_id())?.deletion_block_at(now) {
         Some(block) => Err(MetadataError::VersionLocked(block)),
@@ -1182,7 +1181,7 @@ pub(crate) fn remove_multipart_tx(
     write: &redb::WriteTransaction,
     id: UploadId,
     require_completing: bool,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> Result<MultipartCleanupResult, MetadataError> {
     let upload: MultipartUpload = read_tx(
         write,
@@ -1279,9 +1278,8 @@ pub(crate) fn recover_multipart_completions_tx(
         if committed {
             // A completing upload is finished, not aborted, so this path
             // journals nothing and needs no timestamp of its own.
-            cleaned.extend(
-                remove_multipart_tx(write, upload.id, true, DateTime::<Utc>::default())?.parts,
-            );
+            cleaned
+                .extend(remove_multipart_tx(write, upload.id, true, Timestamp::default())?.parts);
         } else {
             let mut reset = upload;
             reset.state = MultipartUploadState::Active;
@@ -1445,7 +1443,7 @@ mod tests {
         let upload_record = upload(bucket_record.id, "interrupted");
         // One fixed instant, decided by the proposer and carried in the command,
         // stands in for the leader's clock at proposal time.
-        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let at = Timestamp::from_unix_seconds(1_700_000_000).expect("timestamp");
         let commands = vec![
             MetadataCommand::CreateBucket {
                 bucket: Box::new(bucket_record.clone()),
@@ -1529,7 +1527,7 @@ mod tests {
             (
                 MetadataCommand::DeleteBucket {
                     name: bucket_record.name.clone(),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 },
                 "delete_bucket",
             ),
@@ -1661,7 +1659,7 @@ mod tests {
                 &write,
                 MetadataCommand::DeleteBucket {
                     name: BucketName::new("never-created").expect("name"),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 },
             ),
             Err(MetadataError::BucketNotFound)
@@ -1790,7 +1788,7 @@ mod tests {
             &write,
             MetadataCommand::AbortMultipartUpload {
                 upload_id: upload_record.id,
-                at: Utc::now(),
+                at: Timestamp::now(),
             },
         )
         .expect("apply");
@@ -1819,8 +1817,8 @@ mod tests {
             enabled: true,
             expiration: Some(record_store_core::ExpirationDays::new(7).expect("days")),
             noncurrent_version_expiration: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         let stored = object(bucket_record.id, "logs/a", 8);
 

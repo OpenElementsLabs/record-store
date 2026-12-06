@@ -1,9 +1,4 @@
 //! The replicated cluster state machine.
-#![expect(
-    clippy::result_large_err,
-    reason = "the consensus storage trait fixes the error type"
-)]
-
 //!
 //! The state machine is the existing durable Record Store catalogs, applied through
 //! deterministic commands. Reusing the catalogs rather than reimplementing them
@@ -20,10 +15,12 @@ use std::{
     sync::Arc,
 };
 
+use futures_util::{Stream, TryStreamExt};
 use openraft::{
-    EntryPayload, LogId, OptionalSend, RaftSnapshotBuilder, Snapshot, SnapshotMeta, StorageError,
-    StorageIOError, storage::RaftStateMachine,
+    EntryPayload, OptionalSend, RaftSnapshotBuilder, SnapshotMeta,
+    storage::{EntryResponder, RaftStateMachine},
 };
+use openraft_legacy::network_v1::SnapshotReceiverFactory;
 use record_store_cluster::{ClusterCatalog, ClusterCommand, apply_command_tx as apply_cluster_tx};
 use record_store_core::open_database;
 use record_store_metadata::{
@@ -39,7 +36,10 @@ use crate::{
         ClusterWrite, ClusterWriteResponse, classify_cluster_error, classify_metadata_error,
         is_durable_cluster_failure, is_durable_metadata_failure,
     },
-    types::{ConsensusEntry, ConsensusMembership, MemberId, MemberNode, RecordStoreTypeConfig},
+    types::{
+        ConsensusEntry, ConsensusLogId, ConsensusMembership, ConsensusSnapshot,
+        ConsensusSnapshotMeta, RecordStoreTypeConfig, SnapshotData,
+    },
 };
 
 const APPLIED: TableDefinition<&str, &[u8]> = TableDefinition::new("raft.applied.v1");
@@ -57,7 +57,7 @@ fn io<E: std::fmt::Display>(error: E) -> std::io::Error {
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotDocument {
     snapshot_format_version: u32,
-    last_applied: Option<LogId<MemberId>>,
+    last_applied: Option<ConsensusLogId>,
     last_membership: ConsensusMembership,
     metadata: Vec<record_store_metadata::MetadataEntry>,
     cluster: Vec<record_store_cluster::CatalogEntry>,
@@ -156,7 +156,7 @@ impl ReplicatedState {
     /// Returns the applied log position and membership recorded durably.
     pub async fn applied_state(
         &self,
-    ) -> Result<(Option<LogId<MemberId>>, ConsensusMembership), StateMachineError> {
+    ) -> Result<(Option<ConsensusLogId>, ConsensusMembership), StateMachineError> {
         let database = Arc::clone(&self.database);
         tokio::task::spawn_blocking(move || {
             let read = database
@@ -170,7 +170,7 @@ impl ReplicatedState {
 
 pub(crate) fn read_applied_state(
     read: &redb::ReadTransaction,
-) -> Result<(Option<LogId<MemberId>>, ConsensusMembership), std::io::Error> {
+) -> Result<(Option<ConsensusLogId>, ConsensusMembership), std::io::Error> {
     let table = read.open_table(APPLIED).map_err(io)?;
     let last_applied = table
         .get(LAST_APPLIED)
@@ -189,7 +189,7 @@ pub(crate) fn read_applied_state(
     Ok((last_applied, last_membership))
 }
 
-fn record_applied(write: &WriteTransaction, log_id: LogId<MemberId>) -> Result<(), std::io::Error> {
+fn record_applied(write: &WriteTransaction, log_id: ConsensusLogId) -> Result<(), std::io::Error> {
     let encoded = serde_json::to_vec(&Some(log_id)).map_err(io)?;
     let mut table = write.open_table(APPLIED).map_err(io)?;
     table.insert(LAST_APPLIED, encoded.as_slice()).map_err(io)?;
@@ -299,19 +299,37 @@ impl StateMachineStore {
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotPointer {
     snapshot_id: String,
-    last_applied: Option<LogId<MemberId>>,
+    last_applied: Option<ConsensusLogId>,
     last_membership: ConsensusMembership,
 }
 
-impl RaftSnapshotBuilder<RecordStoreTypeConfig> for StateMachineStore {
-    async fn build_snapshot(
-        &mut self,
-    ) -> Result<Snapshot<RecordStoreTypeConfig>, StorageError<MemberId>> {
+impl StateMachineStore {
+    /// Names the local file a snapshot is published under.
+    ///
+    /// Openraft identifies a snapshot by the log position it covers; the name
+    /// only has to be unique on this member. It is built from the position's
+    /// fields rather than the consensus library's display format, so it does
+    /// not change when that format does.
+    async fn next_snapshot_id(&self, last_applied: Option<ConsensusLogId>) -> String {
         let sequence = {
             let mut guard = self.state.snapshot_sequence.lock().await;
             *guard = guard.saturating_add(1);
             *guard
         };
+        match last_applied {
+            Some(log_id) => format!(
+                "{}-{}-{}-{sequence}",
+                log_id.leader_id.term, log_id.leader_id.node_id, log_id.index
+            ),
+            None => format!("empty-{sequence}"),
+        }
+    }
+}
+
+impl RaftSnapshotBuilder<RecordStoreTypeConfig> for StateMachineStore {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> Result<ConsensusSnapshot, std::io::Error> {
         let database = self.state.database();
         let document =
             tokio::task::spawn_blocking(move || -> Result<SnapshotDocument, std::io::Error> {
@@ -330,20 +348,14 @@ impl RaftSnapshotBuilder<RecordStoreTypeConfig> for StateMachineStore {
                 })
             })
             .await
-            .map_err(|error| StorageIOError::read_state_machine(&io(error)))?
-            .map_err(|error| StorageIOError::read_state_machine(&io(error)))?;
+            .map_err(io)??;
 
-        let snapshot_id = match document.last_applied {
-            Some(log_id) => format!("{}-{}-{sequence}", log_id.leader_id, log_id.index),
-            None => format!("empty-{sequence}"),
-        };
+        let snapshot_id = self.next_snapshot_id(document.last_applied).await;
         let meta = SnapshotMeta {
             last_log_id: document.last_applied,
             last_membership: document.last_membership.clone(),
-            snapshot_id: snapshot_id.clone(),
         };
-        let encoded = serde_json::to_vec(&document)
-            .map_err(|error| StorageIOError::read_state_machine(&io(error)))?;
+        let encoded = serde_json::to_vec(&document).map_err(io)?;
         let path = self.snapshot_path(&snapshot_id);
         let pointer_path = self.current_snapshot_pointer();
         let pointer = SnapshotPointer {
@@ -357,13 +369,12 @@ impl RaftSnapshotBuilder<RecordStoreTypeConfig> for StateMachineStore {
             persist_snapshot(&directory, &path, &pointer_path, &pointer, &payload)
         })
         .await
-        .map_err(|error| StorageIOError::write_snapshot(None, &io(error)))?
-        .map_err(|error| StorageIOError::write_snapshot(None, &io(error)))?;
+        .map_err(io)??;
 
         info!(bytes = encoded.len(), "built consensus metadata snapshot");
-        Ok(Snapshot {
+        Ok(ConsensusSnapshot {
             meta,
-            snapshot: Box::new(Cursor::new(encoded)),
+            snapshot: Cursor::new(encoded),
         })
     }
 }
@@ -426,136 +437,53 @@ fn persist_snapshot(
 }
 
 impl RaftStateMachine<RecordStoreTypeConfig> for StateMachineStore {
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = Self;
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<MemberId>>, ConsensusMembership), StorageError<MemberId>> {
-        self.state
-            .applied_state()
-            .await
-            .map_err(|error| StorageIOError::read_state_machine(&io(error)).into())
+    ) -> Result<(Option<ConsensusLogId>, ConsensusMembership), std::io::Error> {
+        self.state.applied_state().await.map_err(io)
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> Result<Vec<ClusterWriteResponse>, StorageError<MemberId>>
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = ConsensusEntry> + OptionalSend,
-        I::IntoIter: OptionalSend,
+        Strm: Stream<Item = Result<EntryResponder<RecordStoreTypeConfig>, std::io::Error>>
+            + Unpin
+            + OptionalSend,
     {
-        let entries: Vec<ConsensusEntry> = entries.into_iter().collect();
+        let batch: Vec<EntryResponder<RecordStoreTypeConfig>> = entries.try_collect().await?;
+        let (entries, responders): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
         let database = self.state.database();
-        tokio::task::spawn_blocking(move || {
-            let mut responses = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let log_id = entry.log_id;
-                match entry.payload {
-                    EntryPayload::Blank => {
-                        commit_applied_only(&database, log_id).map_err(|error| {
-                            StorageError::from(StorageIOError::<MemberId>::apply(
-                                log_id,
-                                &io(error),
-                            ))
-                        })?;
-                        responses.push(ClusterWriteResponse::Noop);
-                    }
-                    EntryPayload::Membership(membership) => {
-                        let stored = ConsensusMembership::new(Some(log_id), membership);
-                        commit_membership(&database, log_id, &stored).map_err(|error| {
-                            StorageError::from(StorageIOError::<MemberId>::apply(
-                                log_id,
-                                &io(error),
-                            ))
-                        })?;
-                        responses.push(ClusterWriteResponse::Noop);
-                    }
-                    EntryPayload::Normal(command) => {
-                        let name = command.name();
-                        let write = database.begin_write().map_err(|error| {
-                            StorageError::from(StorageIOError::<MemberId>::apply(
-                                log_id,
-                                &io(error),
-                            ))
-                        })?;
-                        record_applied(&write, log_id).map_err(|error| {
-                            StorageError::from(StorageIOError::<MemberId>::apply(
-                                log_id,
-                                &io(error),
-                            ))
-                        })?;
-                        match apply_write(&write, command) {
-                            Ok(ClusterWriteResponse::Rejected(rejection)) => {
-                                // Roll the whole entry back, then advance the
-                                // applied position so the entry is not retried.
-                                drop(write);
-                                commit_applied_only(&database, log_id).map_err(|error| {
-                                    StorageError::from(StorageIOError::<MemberId>::apply(
-                                        log_id,
-                                        &io(error),
-                                    ))
-                                })?;
-                                warn!(
-                                    command = name,
-                                    kind = ?rejection.kind,
-                                    message = %rejection.message,
-                                    "replicated command rejected"
-                                );
-                                responses.push(ClusterWriteResponse::Rejected(rejection));
-                            }
-                            Ok(response) => {
-                                write.commit().map_err(|error| {
-                                    StorageError::from(StorageIOError::<MemberId>::apply(
-                                        log_id,
-                                        &io(error),
-                                    ))
-                                })?;
-                                responses.push(response);
-                            }
-                            Err(DurableFailure(reason)) => {
-                                drop(write);
-                                return Err(
-                                    StorageIOError::<MemberId>::apply(log_id, &io(reason)).into()
-                                );
-                            }
-                        }
-                    }
-                }
+        let responses = tokio::task::spawn_blocking(move || apply_entries(&database, entries))
+            .await
+            .map_err(io)??;
+        // Every entry above committed in its own durable transaction, so each
+        // answer reports a write that is already on disk.
+        for (responder, response) in responders.into_iter().zip(responses) {
+            if let Some(responder) = responder {
+                responder.send(response);
             }
-            Ok(responses)
-        })
-        .await
-        .map_err(|error| StorageIOError::write_state_machine(&io(error)))?
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<MemberId>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<MemberId, MemberNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), StorageError<MemberId>> {
+        meta: &ConsensusSnapshotMeta,
+        snapshot: SnapshotData,
+    ) -> Result<(), std::io::Error> {
         let payload = snapshot.into_inner();
-        let document: SnapshotDocument = serde_json::from_slice(&payload)
-            .map_err(|error| StorageIOError::read_snapshot(Some(meta.signature()), &io(error)))?;
+        let document: SnapshotDocument = serde_json::from_slice(&payload).map_err(io)?;
         if document.snapshot_format_version != SNAPSHOT_FORMAT_VERSION {
-            return Err(StorageIOError::read_snapshot(
-                Some(meta.signature()),
-                &io(format!(
-                    "snapshot format version {} is not supported (expected {SNAPSHOT_FORMAT_VERSION})",
-                    document.snapshot_format_version
-                )),
-            )
-            .into());
+            return Err(io(format!(
+                "snapshot format version {} is not supported (expected {SNAPSHOT_FORMAT_VERSION})",
+                document.snapshot_format_version
+            )));
         }
         let database = self.state.database();
         let membership = meta.last_membership.clone();
@@ -571,13 +499,13 @@ impl RaftStateMachine<RecordStoreTypeConfig> for StateMachineStore {
             write.commit().map_err(io)
         })
         .await
-        .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &io(error)))?
-        .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &io(error)))?;
+        .map_err(io)??;
 
-        let path = self.snapshot_path(&meta.snapshot_id);
+        let snapshot_id = self.next_snapshot_id(meta.last_log_id).await;
+        let path = self.snapshot_path(&snapshot_id);
         let pointer_path = self.current_snapshot_pointer();
         let pointer = SnapshotPointer {
-            snapshot_id: meta.snapshot_id.clone(),
+            snapshot_id: snapshot_id.clone(),
             last_applied: meta.last_log_id,
             last_membership: meta.last_membership.clone(),
         };
@@ -586,15 +514,12 @@ impl RaftStateMachine<RecordStoreTypeConfig> for StateMachineStore {
             persist_snapshot(&directory, &path, &pointer_path, &pointer, &payload)
         })
         .await
-        .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &io(error)))?
-        .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &io(error)))?;
-        info!(snapshot = %meta.snapshot_id, "installed consensus metadata snapshot");
+        .map_err(io)??;
+        info!(snapshot = %snapshot_id, "installed consensus metadata snapshot");
         Ok(())
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<RecordStoreTypeConfig>>, StorageError<MemberId>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<ConsensusSnapshot>, std::io::Error> {
         let pointer_path = self.current_snapshot_pointer();
         let directory = self.state.snapshot_directory.clone();
         // A snapshot is an optimization, not the source of truth: this member
@@ -649,23 +574,85 @@ impl RaftStateMachine<RecordStoreTypeConfig> for StateMachineStore {
             },
         )
         .await
-        .map_err(|error| StorageIOError::read_snapshot(None, &io(error)))?
-        .map_err(|error| StorageIOError::read_snapshot(None, &io(error)))?;
+        .map_err(io)??;
 
-        Ok(loaded.map(|(pointer, payload)| Snapshot {
+        Ok(loaded.map(|(pointer, payload)| ConsensusSnapshot {
             meta: SnapshotMeta {
                 last_log_id: pointer.last_applied,
                 last_membership: pointer.last_membership,
-                snapshot_id: pointer.snapshot_id,
             },
-            snapshot: Box::new(Cursor::new(payload)),
+            snapshot: Cursor::new(payload),
         }))
     }
 }
 
+/// Followers still receive snapshots in chunks over the existing transport.
+impl SnapshotReceiverFactory<RecordStoreTypeConfig> for StateMachineStore {
+    type SnapshotReceiver = SnapshotData;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotData, std::io::Error> {
+        Ok(Cursor::new(Vec::new()))
+    }
+}
+
+/// Applies entries in order, each in its own transaction with its applied
+/// position, so a crash can neither apply an entry twice nor lose one.
+fn apply_entries(
+    database: &Arc<Database>,
+    entries: Vec<ConsensusEntry>,
+) -> Result<Vec<ClusterWriteResponse>, std::io::Error> {
+    let mut responses = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let log_id = entry.log_id;
+        match entry.payload {
+            EntryPayload::Blank => {
+                commit_applied_only(database, log_id)?;
+                responses.push(ClusterWriteResponse::Noop);
+            }
+            EntryPayload::Membership(membership) => {
+                let stored = ConsensusMembership::new(Some(log_id), membership);
+                commit_membership(database, log_id, &stored)?;
+                responses.push(ClusterWriteResponse::Noop);
+            }
+            EntryPayload::Normal(command) => {
+                let name = command.name();
+                let write = database.begin_write().map_err(io)?;
+                record_applied(&write, log_id)?;
+                match apply_write(&write, command) {
+                    Ok(ClusterWriteResponse::Rejected(rejection)) => {
+                        // Roll the whole entry back, then advance the applied
+                        // position so the entry is not retried.
+                        drop(write);
+                        commit_applied_only(database, log_id)?;
+                        warn!(
+                            command = name,
+                            kind = ?rejection.kind,
+                            message = %rejection.message,
+                            "replicated command rejected"
+                        );
+                        responses.push(ClusterWriteResponse::Rejected(rejection));
+                    }
+                    Ok(response) => {
+                        write.commit().map_err(io)?;
+                        responses.push(response);
+                    }
+                    Err(DurableFailure(reason)) => {
+                        drop(write);
+                        return Err(io(format!(
+                            "applying entry {} failed: {reason}",
+                            log_id.index
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(responses)
+}
+
 fn commit_applied_only(
     database: &Arc<Database>,
-    log_id: LogId<MemberId>,
+    log_id: ConsensusLogId,
 ) -> Result<(), std::io::Error> {
     let write = database.begin_write().map_err(io)?;
     record_applied(&write, log_id)?;
@@ -674,7 +661,7 @@ fn commit_applied_only(
 
 fn commit_membership(
     database: &Arc<Database>,
-    log_id: LogId<MemberId>,
+    log_id: ConsensusLogId,
     membership: &ConsensusMembership,
 ) -> Result<(), std::io::Error> {
     let write = database.begin_write().map_err(io)?;

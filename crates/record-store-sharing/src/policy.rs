@@ -1,6 +1,6 @@
 use std::time::Duration as StdDuration;
 
-use chrono::Duration;
+use record_store_core::{SignedDuration, time};
 
 /// Deployment-wide limits on what a capability may be created with.
 ///
@@ -14,7 +14,7 @@ pub struct SharingPolicy {
     /// Whether embed links may be created at all.
     pub embeds_enabled: bool,
     /// Longest lifetime a new capability may be given.
-    pub maximum_lifetime: Option<Duration>,
+    pub maximum_lifetime: Option<SignedDuration>,
     /// Whether every new capability must carry an expiry.
     pub require_expiration: bool,
     /// Whether every new share must carry a password.
@@ -28,7 +28,7 @@ pub struct SharingPolicy {
     /// Window applied to both abuse counters.
     pub abuse_window: StdDuration,
     /// How long a password unlock stays valid before it must be re-entered.
-    pub unlock_lifetime: Duration,
+    pub unlock_lifetime: SignedDuration,
 }
 
 impl Default for SharingPolicy {
@@ -38,14 +38,14 @@ impl Default for SharingPolicy {
             embeds_enabled: true,
             // A year is long enough for an asset URL on a website and short
             // enough that a forgotten capability eventually stops working.
-            maximum_lifetime: Some(Duration::days(365)),
+            maximum_lifetime: Some(time::days(365)),
             require_expiration: false,
             require_share_password: false,
             maximum_access_count: 10_000,
             password_attempts_per_window: 10,
             token_probes_per_window: 60,
             abuse_window: StdDuration::from_secs(60),
-            unlock_lifetime: Duration::hours(12),
+            unlock_lifetime: SignedDuration::from_hours(12),
         }
     }
 }
@@ -53,22 +53,21 @@ impl Default for SharingPolicy {
 #[cfg(test)]
 mod tests {
 
-    use chrono::{Duration, Utc};
-
     use super::*;
     use crate::test_support::*;
     use crate::*;
+    use record_store_core::{Timestamp, time};
 
     #[tokio::test]
     async fn deployment_policy_bounds_lifetime_and_can_require_expiry_and_passwords() {
         let policy = SharingPolicy {
-            maximum_lifetime: Some(Duration::days(7)),
+            maximum_lifetime: Some(time::days(7)),
             require_expiration: true,
             require_share_password: true,
             ..SharingPolicy::default()
         };
         let service = service(policy).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         assert!(matches!(
             service.create_share(share_request(), now).await,
@@ -76,7 +75,7 @@ mod tests {
         ));
 
         let mut request = share_request();
-        request.expires_at = Some(now + Duration::days(30));
+        request.expires_at = Some(now + time::days(30));
         request.password = Some("open sesame please".to_owned());
         assert!(matches!(
             service.create_share(request, now).await,
@@ -84,14 +83,14 @@ mod tests {
         ));
 
         let mut request = share_request();
-        request.expires_at = Some(now + Duration::days(3));
+        request.expires_at = Some(now + time::days(3));
         assert!(matches!(
             service.create_share(request, now).await,
             Err(SharingError::PolicyRefused(_))
         ));
 
         let mut request = share_request();
-        request.expires_at = Some(now + Duration::days(3));
+        request.expires_at = Some(now + time::days(3));
         request.password = Some("open sesame please".to_owned());
         assert!(service.create_share(request, now).await.is_ok());
     }
@@ -104,7 +103,7 @@ mod tests {
             ..SharingPolicy::default()
         };
         let service = service(policy).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert!(matches!(
             service.create_share(share_request(), now).await,
             Err(SharingError::PolicyRefused(_))

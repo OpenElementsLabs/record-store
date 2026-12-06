@@ -1,5 +1,4 @@
-use chrono::{DateTime, Utc};
-use record_store_core::{BucketId, BucketName, ObjectKey, ShareLinkId};
+use record_store_core::{BucketId, BucketName, ObjectKey, ShareLinkId, Timestamp};
 
 use crate::*;
 
@@ -19,7 +18,7 @@ pub struct CreateShareRequest {
     /// What the recipient may do.
     pub permission: SharePermission,
     /// Optional expiry.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// Optional password, in the clear exactly once, on the way to a hash.
     pub password: Option<String>,
     /// Optional strict ceiling on deliveries.
@@ -42,7 +41,7 @@ pub struct CreateEmbedRequest {
     /// Which version the embed resolves to.
     pub version: VersionMode,
     /// Optional expiry.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// Origins permitted to read the bytes from a browser.
     pub allowed_origins: Vec<String>,
     /// How the bytes are presented.

@@ -1,9 +1,9 @@
 //! Durable single-node metadata catalog.
 
-use chrono::{DateTime, Duration, Utc};
 use record_store_core::{
     Bucket, BucketId, DeleteMarker, MutationEvent, ObjectId, ObjectKey, ObjectLockState,
-    ObjectMetadata, ObjectVersionRecord, StorageEventType, UploadId, UploadedPart, VersionId,
+    ObjectMetadata, ObjectVersionRecord, SignedDuration, StorageEventType, Timestamp, UploadId,
+    UploadedPart, VersionId,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::de::DeserializeOwned;
@@ -477,7 +477,7 @@ pub(crate) fn remove_object_lock(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LockRelease {
     /// Wall-clock time as the caller observed it.
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
     /// How far behind the high-water mark the clock may be before the catalog
     /// stops trusting it. This absorbs ordinary NTP correction, not a jump.
     pub clock_tolerance_seconds: u32,
@@ -492,7 +492,7 @@ pub struct LockRelease {
 impl LockRelease {
     /// Builds the inputs for an operation that carries no bypass.
     #[must_use]
-    pub const fn new(observed_at: DateTime<Utc>, clock_tolerance_seconds: u32) -> Self {
+    pub const fn new(observed_at: Timestamp, clock_tolerance_seconds: u32) -> Self {
         Self {
             observed_at,
             clock_tolerance_seconds,
@@ -519,7 +519,7 @@ pub(crate) fn observe_clock(
     write: &redb::WriteTransaction,
     release: LockRelease,
 ) -> Result<(), MetadataError> {
-    let now = release.observed_at.timestamp_micros();
+    let now = release.observed_at.unix_micros();
     let mark = {
         let table = write
             .open_table(CLOCK)
@@ -530,9 +530,10 @@ pub(crate) fn observe_clock(
             .map(|value| value.value())
     };
     if let Some(mark) = mark {
-        let tolerance = Duration::seconds(i64::from(release.clock_tolerance_seconds))
-            .num_microseconds()
-            .unwrap_or(0);
+        let tolerance = i64::try_from(
+            SignedDuration::from_secs(i64::from(release.clock_tolerance_seconds)).as_micros(),
+        )
+        .unwrap_or(0);
         if now < mark.saturating_sub(tolerance) {
             return Err(MetadataError::ClockWentBackwards);
         }
@@ -586,7 +587,7 @@ pub(crate) fn journal_event(
     key: Option<&ObjectKey>,
     version_id: Option<VersionId>,
     size: Option<u64>,
-    occurred_at: DateTime<Utc>,
+    occurred_at: Timestamp,
 ) -> Result<(), MetadataError> {
     let sequence = {
         let mut counters = write

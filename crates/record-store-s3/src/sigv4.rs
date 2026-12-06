@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 
 use axum::http::{HeaderMap, Method, Uri, header::HeaderName};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, NaiveDateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::percent_decode_str;
 use record_store_auth::{Principal, SigningSecret};
-use record_store_core::Checksum;
+use record_store_core::{Checksum, Timestamp};
 use sha2::Sha256;
 use uuid::Uuid;
 
@@ -321,7 +320,7 @@ pub(crate) fn reject_unsigned_amz_headers(
     Ok(())
 }
 
-pub(crate) fn parse_request_time(headers: &HeaderMap) -> Result<DateTime<Utc>, S3ErrorKind> {
+pub(crate) fn parse_request_time(headers: &HeaderMap) -> Result<Timestamp, S3ErrorKind> {
     let value = headers
         .get("x-amz-date")
         .and_then(|value| value.to_str().ok())
@@ -329,10 +328,9 @@ pub(crate) fn parse_request_time(headers: &HeaderMap) -> Result<DateTime<Utc>, S
     parse_amz_date(value)
 }
 
-pub(crate) fn parse_amz_date(value: &str) -> Result<DateTime<Utc>, S3ErrorKind> {
-    let naive = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
-        .map_err(|_| S3ErrorKind::AuthorizationHeaderMalformed)?;
-    Ok(naive.and_utc())
+pub(crate) fn parse_amz_date(value: &str) -> Result<Timestamp, S3ErrorKind> {
+    Timestamp::parse_utc(value, "%Y%m%dT%H%M%SZ")
+        .map_err(|_| S3ErrorKind::AuthorizationHeaderMalformed)
 }
 
 pub(crate) fn canonical_request(

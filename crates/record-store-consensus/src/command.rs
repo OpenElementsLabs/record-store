@@ -58,6 +58,14 @@ impl ClusterWrite {
     }
 }
 
+/// Consensus logs entries through this, so it names the command and never
+/// prints the metadata it carries.
+impl std::fmt::Display for ClusterWrite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
 /// The result of applying one replicated write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]

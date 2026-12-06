@@ -17,7 +17,6 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
 use futures_util::StreamExt;
 use record_store_cluster::{
     CapacityAwarePlacement, ClusterCommand, ClusterConfig, ClusterIdentity, DeviceRecord,
@@ -30,7 +29,7 @@ use record_store_consensus::{
 };
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, Checksum, ClusterId, NodeId, ObjectId, ObjectKey,
-    OrganizationId, PayloadFormat, VersioningState, WriteOrigin,
+    OrganizationId, PayloadFormat, SignedDuration, Timestamp, VersioningState, WriteOrigin,
 };
 use record_store_metadata::MetadataRepository;
 use record_store_replication::{
@@ -434,7 +433,7 @@ impl Harness {
                 identity: ClusterIdentity {
                     cluster_id: ClusterId::new(),
                     cluster_format_version: record_store_cluster::CLUSTER_FORMAT_VERSION,
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                     recovery_generation: 0,
                     recovery_id: None,
                     recovered_at: None,
@@ -501,7 +500,7 @@ impl Harness {
                 .write(ClusterWrite::cluster(ClusterCommand::RegisterDevice {
                     node_id: local_node,
                     device: Box::new(record),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 }))
                 .await
                 .expect("register a drive");
@@ -512,7 +511,7 @@ impl Harness {
             id: BucketId::new(),
             organization_id: OrganizationId::from_uuid(uuid::Uuid::from_u128(1)),
             name: BucketName::new("durability").expect("bucket name"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,
@@ -628,9 +627,9 @@ async fn register(consensus: &MetadataConsensus, node_id: NodeId, index: usize) 
                     temporary_bytes: 0,
                 },
                 devices: Vec::new(),
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
             }),
-            at: Utc::now(),
+            at: Timestamp::now(),
         }))
         .await
         .expect("register a node");
@@ -639,7 +638,7 @@ async fn register(consensus: &MetadataConsensus, node_id: NodeId, index: usize) 
             node_id,
             state: NodeState::Healthy,
             reason: Some("test fixture".to_owned()),
-            at: Utc::now(),
+            at: Timestamp::now(),
         }))
         .await
         .expect("mark the node healthy");
@@ -1208,7 +1207,7 @@ impl Harness {
                 state: ReplicaState::Corrupt,
                 checksum: None,
                 verified: false,
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("record the damage");
@@ -1699,7 +1698,7 @@ async fn repair_status_reports_backlog_age_and_why_work_is_failing() {
         ReplicaTaskKind::Repair,
         record_store_cluster::ReplicaTaskPriority::High,
         1_024,
-        Utc::now() - chrono::Duration::seconds(90),
+        Timestamp::now() - SignedDuration::from_secs(90),
     )
     .with_target(Some(harness.peers[0]));
     harness
@@ -1719,7 +1718,7 @@ async fn repair_status_reports_backlog_age_and_why_work_is_failing() {
             fence: 0,
             reason: "destination refused the transfer".into(),
             maximum_attempts: 8,
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("record the failure");
@@ -1858,8 +1857,8 @@ async fn a_silent_node_is_marked_suspect_and_then_unreachable() {
             node_id,
             capacity: NodeCapacity::default(),
             activity: record_store_cluster::NodeActivity::default(),
-            at: Utc::now()
-                - chrono::Duration::seconds(
+            at: Timestamp::now()
+                - SignedDuration::from_secs(
                     i64::try_from(policy.suspect_timeout_seconds + 5).expect("timeout"),
                 ),
         })
@@ -1887,8 +1886,8 @@ async fn a_silent_node_is_marked_suspect_and_then_unreachable() {
             node_id,
             capacity: NodeCapacity::default(),
             activity: record_store_cluster::NodeActivity::default(),
-            at: Utc::now()
-                - chrono::Duration::seconds(
+            at: Timestamp::now()
+                - SignedDuration::from_secs(
                     i64::try_from(policy.offline_timeout_seconds + 5).expect("timeout"),
                 ),
         })
@@ -1931,8 +1930,8 @@ async fn a_node_that_reports_in_again_recovers() {
             node_id,
             capacity: NodeCapacity::default(),
             activity: record_store_cluster::NodeActivity::default(),
-            at: Utc::now()
-                - chrono::Duration::seconds(
+            at: Timestamp::now()
+                - SignedDuration::from_secs(
                     i64::try_from(policy.suspect_timeout_seconds + 5).expect("timeout"),
                 ),
         })
@@ -1947,7 +1946,7 @@ async fn a_node_that_reports_in_again_recovers() {
             node_id,
             capacity: NodeCapacity::default(),
             activity: record_store_cluster::NodeActivity::default(),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("fresh heartbeat");
@@ -1991,8 +1990,8 @@ async fn an_expired_movement_lease_returns_its_task_to_the_queue() {
         state: record_store_cluster::ReplicaTaskState::Queued,
         attempts: 0,
         last_error: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     };
     harness
         .context
@@ -2009,7 +2008,7 @@ async fn an_expired_movement_lease_returns_its_task_to_the_queue() {
             task_id: task.id,
             node_id,
             lease_seconds: 1,
-            at: Utc::now() - chrono::Duration::seconds(3_600),
+            at: Timestamp::now() - SignedDuration::from_secs(3_600),
         })
         .await
         .expect("claim with an already-expired lease");
@@ -2093,7 +2092,7 @@ async fn a_drained_node_is_reported_as_degraded_rather_than_ready() {
             node_id: harness.context.node_id,
             state: NodeState::Draining,
             reason: Some("operator drained".to_owned()),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("drain this node");
@@ -2154,7 +2153,7 @@ async fn reconciliation_of_a_consistent_node_changes_nothing() {
         &harness.context,
         PayloadFormat::Plaintext,
         64,
-        chrono::Duration::hours(1),
+        SignedDuration::from_hours(1),
     )
     .await
     .expect("reconcile");
@@ -2185,7 +2184,7 @@ async fn a_zero_reconciliation_batch_does_nothing() {
         &harness.context,
         PayloadFormat::Plaintext,
         0,
-        chrono::Duration::hours(1),
+        SignedDuration::from_hours(1),
     )
     .await
     .expect("a zero batch is a no-op");
@@ -2345,7 +2344,7 @@ fn profile() -> NodeProfile {
         available_bytes: 900_000,
         replica_bytes: 100_000,
         temporary_bytes: 0,
-        started_at: Utc::now().to_rfc3339(),
+        started_at: Timestamp::now().to_rfc3339(),
         s3_endpoint: String::new(),
         devices_json: "[]".to_owned(),
     }
@@ -2500,7 +2499,7 @@ async fn a_decommissioned_node_cannot_rejoin_on_its_old_identity() {
             node_id,
             state: NodeState::Decommissioned,
             reason: Some("decommissioned in a test".into()),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("decommission the node");
@@ -2563,7 +2562,7 @@ async fn collecting_a_tombstone_schedules_deletion_on_every_holder() {
         .cluster
         .apply(ClusterCommand::DeletePlacement {
             object_id,
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("delete placement");
@@ -2643,7 +2642,7 @@ async fn an_under_replicated_payload_is_scheduled_for_repair() {
         .apply(ClusterCommand::RemoveReplica {
             object_id,
             node_id: harness.peers[0],
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("remove a replica");
@@ -2685,7 +2684,7 @@ async fn raising_the_desired_replica_count_creates_repair_work() {
         .apply(ClusterCommand::SetDesiredReplicas {
             object_id,
             desired: 5,
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
         .expect("raise the target");
@@ -2771,7 +2770,7 @@ async fn a_bucket_storage_class_resolves_to_a_policy_or_is_reported() {
         id: BucketId::new(),
         organization_id: OrganizationId::from_uuid(uuid::Uuid::from_u128(1)),
         name: BucketName::new("archived").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: Some(StorageClass::new("archive").expect("class")),
@@ -2804,7 +2803,7 @@ async fn a_bucket_storage_class_resolves_to_a_policy_or_is_reported() {
                 strict_failure_domains: false,
                 minimum_free_space_percent: 0,
             }),
-            at: Utc::now(),
+            at: Timestamp::now(),
         }))
         .await
         .expect("define the class");

@@ -6,8 +6,7 @@
 
 use std::fmt::{self, Debug, Formatter};
 
-use chrono::{DateTime, TimeDelta, Utc};
-use record_store_core::{JoinTokenId, NodeCredentialId, NodeId};
+use record_store_core::{JoinTokenId, NodeCredentialId, NodeId, SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -88,9 +87,9 @@ pub struct NodeCredential {
     /// SHA-256 digest of the presented secret.
     pub secret_digest: [u8; 32],
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Time the credential was last rotated.
-    pub rotated_at: Option<DateTime<Utc>>,
+    pub rotated_at: Option<Timestamp>,
     /// Whether the credential may currently be used.
     pub disabled: bool,
 }
@@ -107,7 +106,7 @@ pub struct IssuedNodeCredential {
 impl NodeCredential {
     /// Issues a credential for a node.
     #[must_use]
-    pub fn issue(node_id: NodeId, now: DateTime<Utc>) -> IssuedNodeCredential {
+    pub fn issue(node_id: NodeId, now: Timestamp) -> IssuedNodeCredential {
         let id = NodeCredentialId::new();
         let raw = format!(
             "{NODE_CREDENTIAL_PREFIX}.{}.{}",
@@ -129,7 +128,7 @@ impl NodeCredential {
 
     /// Rotates the credential, returning the replacement secret.
     #[must_use]
-    pub fn rotate(&self, now: DateTime<Utc>) -> IssuedNodeCredential {
+    pub fn rotate(&self, now: Timestamp) -> IssuedNodeCredential {
         let raw = format!(
             "{NODE_CREDENTIAL_PREFIX}.{}.{}",
             self.id.as_uuid().simple(),
@@ -181,9 +180,9 @@ pub struct JoinToken {
     /// SHA-256 digest of the presented token.
     pub token_digest: [u8; 32],
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Expiry time.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Maximum number of successful joins.
     pub maximum_uses: u32,
     /// Successful joins so far.
@@ -215,7 +214,7 @@ impl JoinToken {
         lifetime_seconds: u64,
         maximum_uses: u32,
         description: String,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> IssuedJoinToken {
         let id = JoinTokenId::new();
         let raw = format!(
@@ -227,9 +226,7 @@ impl JoinToken {
             Self::MINIMUM_LIFETIME_SECONDS,
             Self::MAXIMUM_LIFETIME_SECONDS,
         );
-        let expires_at = now
-            + TimeDelta::try_seconds(i64::try_from(lifetime).unwrap_or(3_600))
-                .unwrap_or_else(TimeDelta::zero);
+        let expires_at = now + SignedDuration::from_secs(i64::try_from(lifetime).unwrap_or(3_600));
         IssuedJoinToken {
             record: Self {
                 id,
@@ -246,7 +243,7 @@ impl JoinToken {
     }
 
     /// Verifies a presented token without consuming it.
-    pub fn verify(&self, presented: &str, now: DateTime<Utc>) -> Result<(), CredentialError> {
+    pub fn verify(&self, presented: &str, now: Timestamp) -> Result<(), CredentialError> {
         if self.revoked {
             return Err(CredentialError::Revoked);
         }
@@ -271,7 +268,7 @@ impl JoinToken {
 
     /// Returns whether the token can never be used again.
     #[must_use]
-    pub fn spent(&self, now: DateTime<Utc>) -> bool {
+    pub fn spent(&self, now: Timestamp) -> bool {
         self.revoked || self.uses >= self.maximum_uses || now >= self.expires_at
     }
 }
@@ -298,10 +295,11 @@ fn parse_prefixed(presented: &str, expected_prefix: &str) -> Result<Uuid, Creden
 #[cfg(test)]
 mod tests {
     use super::*;
+    use record_store_core::{SignedDuration, Timestamp};
 
     #[test]
     fn node_credentials_verify_only_their_own_secret() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = NodeCredential::issue(NodeId::new(), now);
         let other = NodeCredential::issue(NodeId::new(), now);
         assert!(issued.record.verify(issued.secret.expose()).is_ok());
@@ -313,7 +311,7 @@ mod tests {
 
     #[test]
     fn rotation_invalidates_the_previous_secret_without_touching_others() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = NodeCredential::issue(NodeId::new(), now);
         let unaffected = NodeCredential::issue(NodeId::new(), now);
         let rotated = issued.record.rotate(now);
@@ -328,7 +326,7 @@ mod tests {
 
     #[test]
     fn disabled_credentials_are_refused() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut issued = NodeCredential::issue(NodeId::new(), now);
         issued.record.disabled = true;
         assert!(matches!(
@@ -339,7 +337,7 @@ mod tests {
 
     #[test]
     fn join_tokens_expire_and_are_single_use_by_default() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = JoinToken::issue(120, 1, "compose".into(), now);
         let mut record = issued.record.clone();
         record
@@ -354,7 +352,7 @@ mod tests {
 
         let mut fresh = JoinToken::issue(120, 1, String::new(), now).record;
         assert!(matches!(
-            fresh.verify("wrong", now + TimeDelta::try_seconds(3_600).expect("delta")),
+            fresh.verify("wrong", now + SignedDuration::from_secs(3_600)),
             Err(CredentialError::Expired)
         ));
         fresh.revoked = true;
@@ -366,7 +364,7 @@ mod tests {
 
     #[test]
     fn credential_parsing_rejects_foreign_and_malformed_values() {
-        let issued = NodeCredential::issue(NodeId::new(), Utc::now());
+        let issued = NodeCredential::issue(NodeId::new(), Timestamp::now());
         assert_eq!(
             parse_node_credential(issued.secret.expose()).expect("parse"),
             issued.record.id
@@ -383,7 +381,7 @@ mod tests {
                 "accepted malformed credential {value}"
             );
         }
-        let token = JoinToken::issue(60, 1, String::new(), Utc::now());
+        let token = JoinToken::issue(60, 1, String::new(), Timestamp::now());
         assert_eq!(
             parse_join_token(token.token.expose()).expect("parse"),
             token.record.id

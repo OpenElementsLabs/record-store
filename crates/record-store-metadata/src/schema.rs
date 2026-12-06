@@ -1,8 +1,8 @@
 //! Durable single-node metadata catalog.
 
-use chrono::Utc;
 use record_store_core::{
-    Bucket, BucketId, ObjectId, ObjectKey, ObjectMetadata, ObjectVersionRecord, VersionId,
+    Bucket, BucketId, ObjectId, ObjectKey, ObjectMetadata, ObjectVersionRecord, Timestamp,
+    VersionId,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::Deserialize;
@@ -316,8 +316,8 @@ pub(crate) struct LegacyObjectMetadata {
     checksum: record_store_core::Checksum,
     content_type: Option<String>,
     custom_metadata: std::collections::BTreeMap<String, String>,
-    created_at: chrono::DateTime<Utc>,
-    modified_at: chrono::DateTime<Utc>,
+    created_at: Timestamp,
+    modified_at: Timestamp,
 }
 
 pub(crate) fn decode_migrating_object(bytes: &[u8]) -> Result<ObjectMetadata, MetadataError> {

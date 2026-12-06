@@ -8,13 +8,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use record_store_cluster::{
     ClusterCommand, ClusterOutcome, NodeCredential, NodeIdentityStore, NodeVersions,
     check_compatibility, parse_join_token,
 };
 use record_store_consensus::{ClusterWrite, ConsensusError, MetadataConsensus, rejection_error};
-use record_store_core::NodeId;
+use record_store_core::{NodeId, Timestamp};
 use record_store_protocol::system_v1::NodeDescriptor;
 use record_store_rpc::{ClusterAdmission, JoinOutcome, NodeJoinRequest};
 use tracing::{info, warn};
@@ -90,7 +89,7 @@ impl ClusterAdmission for JoinCoordinator {
                     "the join token is not recognized",
                 )
             })?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         token.verify(&request.join_token, now).map_err(|error| {
             rejection_error(
                 record_store_consensus::RejectionKind::JoinTokenNotFound,
@@ -267,7 +266,7 @@ pub fn bind_identity(
     member_id: u64,
 ) -> Result<(), String> {
     store
-        .bind(cluster_id, member_id, Utc::now())
+        .bind(cluster_id, member_id, Timestamp::now())
         .map(|_| ())
         .map_err(|error| {
             warn!(%error, "cluster binding refused");

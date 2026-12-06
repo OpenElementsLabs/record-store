@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction};
 
 use crate::topology::NodeRecord;
 
 use crate::catalog::codec::put_raw;
 use crate::catalog::*;
+use record_store_core::{SignedDuration, Timestamp};
 
 /// Exports every cluster table for a consensus snapshot.
 ///
@@ -67,20 +67,20 @@ pub fn import_tx(write: &WriteTransaction, entries: &[CatalogEntry]) -> CatalogR
 
 /// Returns how long a node has been silent, for failure detection.
 #[must_use]
-pub fn silence(node: &NodeRecord, now: DateTime<Utc>) -> TimeDelta {
-    now.signed_duration_since(node.last_heartbeat_at.unwrap_or(node.joined_at))
+pub fn silence(node: &NodeRecord, now: Timestamp) -> SignedDuration {
+    now.duration_since(node.last_heartbeat_at.unwrap_or(node.joined_at))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
     use redb::ReadableDatabase;
 
     use super::*;
     use crate::catalog::test_support::*;
     use crate::command::ClusterCommand;
+    use record_store_core::Timestamp;
 
     #[tokio::test]
     async fn snapshot_export_and_import_round_trip() {
@@ -88,7 +88,7 @@ mod tests {
         catalog
             .apply(ClusterCommand::RegisterNode {
                 registration: Box::new(registration()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("register");

@@ -11,11 +11,10 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use chrono::Utc;
 use record_store_audit::{AuditEvent, AuditRepository, AuditResult};
 use record_store_core::{
     AuditEventId, Bucket, BucketName, ObjectKey, ObjectLockConfiguration, ObjectLockState,
-    VersionId,
+    Timestamp, VersionId,
 };
 use record_store_metadata::{LockRelease, MetadataRepository};
 use tracing::warn;
@@ -74,7 +73,7 @@ pub(crate) struct LockPolicy {
 impl LockPolicy {
     /// Builds the clock and bypass inputs for one operation.
     pub(crate) fn release(&self, context: &LockContext) -> LockRelease {
-        LockRelease::new(Utc::now(), self.clock_tolerance_seconds)
+        LockRelease::new(Timestamp::now(), self.clock_tolerance_seconds)
             .with_governance_bypass(context.bypass_governance)
     }
 
@@ -115,7 +114,7 @@ impl LockPolicy {
         metadata.insert("bypass".into(), "governance".into());
         let event = AuditEvent {
             event_id: AuditEventId::new(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             request_id: None,
             principal: context.principal.clone(),
             credential_id: None,
@@ -307,7 +306,9 @@ impl ObjectLockService {
             (None, Some(state)) if !state.is_unlocked() => Err(ServiceError::ObjectLockNotEnabled),
             (None, _) => Ok(None),
             (Some(_), Some(state)) => Ok(Some(state)),
-            (Some(configuration), None) => Ok(Some(configuration.initial_state_at(Utc::now())?)),
+            (Some(configuration), None) => {
+                Ok(Some(configuration.initial_state_at(Timestamp::now())?))
+            }
         }
     }
 
@@ -453,7 +454,7 @@ pub struct RetainedVersion {
     /// Retention mode, when a retention was applied.
     pub retention_mode: Option<String>,
     /// When the retention expires, when there is one.
-    pub retain_until: Option<chrono::DateTime<Utc>>,
+    pub retain_until: Option<Timestamp>,
     /// Whether a legal hold is on.
     pub legal_hold: bool,
     /// Whether anything still holds this version.
@@ -465,7 +466,7 @@ pub struct RetainedVersion {
 pub struct RetentionReport {
     /// When the report was produced. Retention is time-relative, so a report
     /// without its own timestamp cannot be interpreted later.
-    pub generated_at: chrono::DateTime<Utc>,
+    pub generated_at: Timestamp,
     /// Every bucket with Object Lock enabled.
     pub buckets: Vec<LockedBucket>,
     /// Versions with a lock record, held and elapsed alike.
@@ -488,7 +489,7 @@ impl ObjectLockService {
     pub async fn retention_report(&self) -> Result<RetentionReport, ServiceError> {
         self.metrics.requests.fetch_add(1, Ordering::Relaxed);
         let _permit = self.acquire().await?;
-        let generated_at = Utc::now();
+        let generated_at = Timestamp::now();
 
         let mut buckets: Vec<LockedBucket> = self
             .metadata

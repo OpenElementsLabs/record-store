@@ -1,5 +1,4 @@
-use chrono::{DateTime, Utc};
-use record_store_core::{DeviceId, NodeId, ObjectId};
+use record_store_core::{DeviceId, NodeId, ObjectId, Timestamp};
 
 use crate::{
     replica::ReplicaState,
@@ -59,9 +58,9 @@ pub(crate) const fn replica_state_code(state: ReplicaState) -> u8 {
     }
 }
 
-pub(crate) fn ordered_timestamp(value: DateTime<Utc>) -> [u8; 8] {
+pub(crate) fn ordered_timestamp(value: Timestamp) -> [u8; 8] {
     // Flip the sign bit so that byte ordering matches numeric ordering.
-    ((value.timestamp_millis() as u64) ^ (1_u64 << 63)).to_be_bytes()
+    ((value.unix_millis() as u64) ^ (1_u64 << 63)).to_be_bytes()
 }
 
 pub(crate) fn prefix_successor(prefix: &[u8]) -> Vec<u8> {

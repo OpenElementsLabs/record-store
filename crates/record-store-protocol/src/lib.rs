@@ -8,7 +8,7 @@
 ///
 /// The authoritative compatibility rules live in `record-store-cluster`; this constant
 /// exists so the generated contracts and those rules cannot drift apart.
-pub const PROTOCOL_MAJOR_VERSION: u32 = 1;
+pub const PROTOCOL_MAJOR_VERSION: u32 = 2;
 
 /// Version 1 node identity and lifecycle messages.
 pub mod system_v1 {

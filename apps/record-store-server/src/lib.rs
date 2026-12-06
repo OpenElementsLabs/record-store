@@ -18,7 +18,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use chrono::Utc;
 use record_store_api::{
     AppState, ClusterManagement, ManagementAuth, MetricsAuth, SharingManagement,
 };
@@ -27,7 +26,7 @@ use record_store_auth::{
     Authorizer, CredentialManager, CredentialStoreError, SigningCredentialProvider,
 };
 use record_store_config::{Config, ConfigError};
-use record_store_core::OrganizationId;
+use record_store_core::{OrganizationId, SignedDuration, Timestamp, time};
 use record_store_events::{
     EventError, EventRepository, RedbEventRepository, WebhookConfig, WebhookWorker,
 };
@@ -409,14 +408,14 @@ pub async fn initialize(config: &Config) -> Result<ServerRuntime, StartupError> 
             shares_enabled: config.sharing.shares_enabled,
             embeds_enabled: config.sharing.embeds_enabled,
             maximum_lifetime: (config.sharing.maximum_lifetime_days > 0)
-                .then(|| chrono::Duration::days(i64::from(config.sharing.maximum_lifetime_days))),
+                .then(|| time::days(i64::from(config.sharing.maximum_lifetime_days))),
             require_expiration: config.sharing.require_expiration,
             require_share_password: config.sharing.require_share_password,
             maximum_access_count: config.sharing.maximum_access_count,
             password_attempts_per_window: config.sharing.password_attempts_per_minute,
             token_probes_per_window: config.sharing.token_probes_per_minute,
             abuse_window: Duration::from_secs(60),
-            unlock_lifetime: chrono::Duration::hours(i64::from(
+            unlock_lifetime: SignedDuration::from_hours(i64::from(
                 config.sharing.unlock_lifetime_hours,
             )),
         },
@@ -429,7 +428,9 @@ pub async fn initialize(config: &Config) -> Result<ServerRuntime, StartupError> 
         .parsed_trusted_proxies()
         .map_err(|error| StartupError::Configuration(ConfigError::Validation(error.to_string())))?;
     // One ring, shared: the sampler writes it and the endpoint reads it.
-    let metrics_history = Arc::new(record_store_api::history::MetricsHistory::new(Utc::now()));
+    let metrics_history = Arc::new(record_store_api::history::MetricsHistory::new(
+        Timestamp::now(),
+    ));
     let mut management_state = AppState::new(
         storage_dependency,
         metadata_dependency,
@@ -656,12 +657,12 @@ async fn run_metrics_sampler(
     history: Arc<record_store_api::history::MetricsHistory>,
     cancellation: CancellationToken,
 ) {
-    history.observe(Utc::now(), services.metrics.snapshot());
+    history.observe(Timestamp::now(), services.metrics.snapshot());
     let interval = Duration::from_secs(record_store_api::history::SAMPLE_INTERVAL_SECONDS);
     run_observation_loop(interval, cancellation, || async {
         // Reading four atomics cannot fail, so there is nothing to report and
         // nothing that could hold up a shutdown.
-        history.observe(Utc::now(), services.metrics.snapshot());
+        history.observe(Timestamp::now(), services.metrics.snapshot());
     })
     .await;
 }

@@ -14,9 +14,10 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::Utc;
 use record_store_audit::{AuditEvent, AuditRepository, AuditResult};
-use record_store_core::{AuditEventId, LifecycleRule, LifecycleRuleId, open_database};
+use record_store_core::{
+    AuditEventId, LifecycleRule, LifecycleRuleId, Timestamp, open_database, time,
+};
 use record_store_metadata::{
     ListObjectVersionsRequest, ListObjectsRequest, MetadataError, MetadataRepository,
 };
@@ -203,7 +204,7 @@ impl LifecycleWorker {
                     limit: self.batch_size,
                 })
                 .await?;
-            let cutoff = Utc::now() - chrono::Duration::days(i64::from(days.get()));
+            let cutoff = Timestamp::now() - time::days(i64::from(days.get()));
             for object in page.objects {
                 result.scanned = result.scanned.saturating_add(1);
                 if object.modified_at <= cutoff {
@@ -266,7 +267,7 @@ impl LifecycleWorker {
                     limit: self.batch_size,
                 })
                 .await?;
-            let cutoff = Utc::now() - chrono::Duration::days(i64::from(days.get()));
+            let cutoff = Timestamp::now() - time::days(i64::from(days.get()));
             for version in page.versions {
                 result.scanned = result.scanned.saturating_add(1);
                 if !version.is_latest && version.record.created_at() <= cutoff {
@@ -374,7 +375,7 @@ impl LifecycleWorker {
         self.audit
             .append(&AuditEvent {
                 event_id: AuditEventId::new(),
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 request_id: None,
                 principal: "system:lifecycle".into(),
                 credential_id: None,
@@ -407,7 +408,7 @@ impl LifecycleWorker {
         }
         let event = AuditEvent {
             event_id: AuditEventId::new(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             request_id: None,
             principal: "system:lifecycle".into(),
             credential_id: None,
@@ -508,7 +509,8 @@ mod tests {
     use record_store_audit::{AuditQuery, RedbAuditRepository};
     use record_store_core::{
         Bucket, BucketId, BucketName, BucketQuota, Checksum, ETag, ExpirationDays, ObjectId,
-        ObjectKey, ObjectMetadata, OrganizationId, VersionId, VersioningState, WriteOrigin,
+        ObjectKey, ObjectMetadata, OrganizationId, Timestamp, VersionId, VersioningState,
+        WriteOrigin, time,
     };
     use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
     use record_store_service::{ObjectLockLimits, ServiceLimits};
@@ -528,7 +530,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new("lifecycle-test").expect("bucket name"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,
@@ -552,8 +554,8 @@ mod tests {
                     etag: ETag::from_md5([0_u8; 16]),
                     content_type: None,
                     custom_metadata: BTreeMap::new(),
-                    created_at: Utc::now() - chrono::Duration::days(3),
-                    modified_at: Utc::now() - chrono::Duration::days(3),
+                    created_at: Timestamp::now() - time::days(3),
+                    modified_at: Timestamp::now() - time::days(3),
                 },
                 None,
                 WriteOrigin::Direct,
@@ -568,8 +570,8 @@ mod tests {
                 enabled: true,
                 expiration: Some(ExpirationDays::new(1).expect("days")),
                 noncurrent_version_expiration: None,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
             })
             .await
             .expect("rule");
@@ -732,7 +734,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new("kept").expect("bucket"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,
@@ -756,8 +758,8 @@ mod tests {
                     etag: ETag::from_md5([0_u8; 16]),
                     content_type: None,
                     custom_metadata: BTreeMap::new(),
-                    created_at: Utc::now() - chrono::Duration::days(365),
-                    modified_at: Utc::now() - chrono::Duration::days(365),
+                    created_at: Timestamp::now() - time::days(365),
+                    modified_at: Timestamp::now() - time::days(365),
                 },
                 None,
                 WriteOrigin::Direct,
@@ -833,7 +835,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new("records").expect("bucket"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Enabled,
             quota: BucketQuota::default(),
             storage_class: None,
@@ -843,7 +845,7 @@ mod tests {
         };
         metadata.create_bucket(&bucket).await.expect("bucket");
 
-        let old = Utc::now() - chrono::Duration::days(30);
+        let old = Timestamp::now() - time::days(30);
         let stored = |key: &str| ObjectMetadata {
             id: ObjectId::new(),
             bucket_id: bucket.id,
@@ -869,7 +871,7 @@ mod tests {
                 Some(ObjectLockState {
                     retention: Some(Retention {
                         mode: RetentionMode::Compliance,
-                        retain_until: Utc::now() + chrono::Duration::days(3_650),
+                        retain_until: Timestamp::now() + time::days(3_650),
                     }),
                     legal_hold: false,
                 }),
@@ -900,8 +902,8 @@ mod tests {
                 enabled: true,
                 expiration: None,
                 noncurrent_version_expiration: Some(ExpirationDays::new(1).expect("days")),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
             })
             .await
             .expect("rule");
@@ -1020,7 +1022,7 @@ mod tests {
                 id: BucketId::new(),
                 organization_id: OrganizationId::new(),
                 name: BucketName::new("handover").expect("bucket"),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 versioning: VersioningState::Disabled,
                 quota: BucketQuota::default(),
                 storage_class: None,
@@ -1029,7 +1031,7 @@ mod tests {
                 cors: None,
             };
             metadata.create_bucket(&bucket).await.expect("bucket");
-            let old = Utc::now() - chrono::Duration::days(3);
+            let old = Timestamp::now() - time::days(3);
             for key in keys {
                 metadata
                     .put_object(
@@ -1062,8 +1064,8 @@ mod tests {
                     enabled: true,
                     expiration: Some(ExpirationDays::new(1).expect("days")),
                     noncurrent_version_expiration: None,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: Timestamp::now(),
+                    updated_at: Timestamp::now(),
                 })
                 .await
                 .expect("rule");

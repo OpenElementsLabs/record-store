@@ -620,12 +620,12 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::test_support::*;
-    use chrono::Utc;
+    use record_store_core::Timestamp;
 
     #[tokio::test]
     async fn signed_s3_lifecycle_streams_metadata_ranges_listing_and_idempotent_delete() {
         let (_directory, application, _credentials) = test_router().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let response = application
             .clone()
@@ -916,7 +916,7 @@ mod tests {
     #[tokio::test]
     async fn multipart_and_versioning_work_through_signed_s3_requests() {
         let (_directory, application, _credentials) = test_router().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let create = application
             .clone()
             .oneshot(signed_request(
@@ -1948,12 +1948,12 @@ async fn attach_object_lock_headers(
 #[cfg(test)]
 mod object_lock_tests {
     use axum::http::{Method, StatusCode};
-    use chrono::{Duration, Utc};
 
     use crate::test_support::*;
+    use record_store_core::{Timestamp, time};
 
     fn retain_until(days: i64) -> String {
-        (Utc::now() + Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        (Timestamp::now() + time::days(days)).to_rfc3339_millis()
     }
 
     fn retention_document(mode: &str, days: i64) -> String {

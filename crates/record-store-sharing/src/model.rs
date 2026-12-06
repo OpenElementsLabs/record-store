@@ -8,8 +8,9 @@
 //! a conditional, and the first time one of the conditionals was forgotten the
 //! result would be a security decision applied to the wrong capability.
 
-use chrono::{DateTime, Utc};
-use record_store_core::{BucketId, BucketName, EmbedLinkId, ObjectKey, ShareLinkId, VersionId};
+use record_store_core::{
+    BucketId, BucketName, EmbedLinkId, ObjectKey, ShareLinkId, Timestamp, VersionId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{origin::AllowedOrigin, password::PasswordHash};
@@ -204,9 +205,9 @@ pub struct ShareLink {
     /// The management identity that created it. Never a credential.
     pub created_by: String,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Expiry, when one was set.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// What the recipient may do.
     pub permission: SharePermission,
     /// Verifier for an optional share password. Never the password.
@@ -220,10 +221,10 @@ pub struct ShareLink {
     pub access_count: u32,
     /// When the share was withdrawn, if it was.
     #[serde(default)]
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<Timestamp>,
     /// Last successful authorization.
     #[serde(default)]
-    pub last_accessed_at: Option<DateTime<Utc>>,
+    pub last_accessed_at: Option<Timestamp>,
 }
 
 impl ShareLink {
@@ -232,7 +233,7 @@ impl ShareLink {
     /// Revocation is checked first and unconditionally: an operator who revokes
     /// a share has made a decision that no other field may soften.
     #[must_use]
-    pub fn status(&self, now: DateTime<Utc>) -> CapabilityStatus {
+    pub fn status(&self, now: Timestamp) -> CapabilityStatus {
         if self.revoked_at.is_some() {
             return CapabilityStatus::Revoked;
         }
@@ -267,9 +268,9 @@ pub struct EmbedLink {
     /// The management identity that created it.
     pub created_by: String,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Expiry, when one was set.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// Origins permitted to read these bytes from a browser. Empty means the
     /// embed is not origin-restricted, and the unguessable token is the whole
     /// capability.
@@ -283,22 +284,22 @@ pub struct EmbedLink {
     pub content_type: String,
     /// When the embed was withdrawn, if it was.
     #[serde(default)]
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<Timestamp>,
     /// Last successful authorization.
     #[serde(default)]
-    pub last_accessed_at: Option<DateTime<Utc>>,
+    pub last_accessed_at: Option<Timestamp>,
     /// Successful authorizations so far. Operational telemetry, not a limit.
     #[serde(default)]
     pub access_count: u64,
     /// Last administrative update.
     #[serde(default)]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 impl EmbedLink {
     /// Returns the embed's state at `now`.
     #[must_use]
-    pub fn status(&self, now: DateTime<Utc>) -> CapabilityStatus {
+    pub fn status(&self, now: Timestamp) -> CapabilityStatus {
         if self.revoked_at.is_some() {
             return CapabilityStatus::Revoked;
         }
@@ -319,9 +320,8 @@ impl EmbedLink {
 mod tests {
     use std::str::FromStr;
 
-    use chrono::Duration;
-
     use super::*;
+    use record_store_core::{SignedDuration, Timestamp};
 
     fn target() -> CapabilityTarget {
         CapabilityTarget {
@@ -338,7 +338,7 @@ mod tests {
             label: "Board review".to_owned(),
             target: target(),
             created_by: "management:system-administrator".to_owned(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             expires_at: None,
             permission: SharePermission::ViewAndDownload,
             password: None,
@@ -351,29 +351,29 @@ mod tests {
 
     #[test]
     fn revocation_outranks_every_other_state() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut link = share();
-        link.expires_at = Some(now - Duration::hours(1));
+        link.expires_at = Some(now - SignedDuration::from_hours(1));
         link.maximum_access_count = Some(1);
         link.access_count = 5;
-        link.revoked_at = Some(now - Duration::minutes(1));
+        link.revoked_at = Some(now - SignedDuration::from_mins(1));
         assert_eq!(link.status(now), CapabilityStatus::Revoked);
         assert!(!link.status(now).usable());
     }
 
     #[test]
     fn expiry_is_inclusive_so_a_share_is_dead_at_its_expiry_instant() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut link = share();
         link.expires_at = Some(now);
         assert_eq!(link.status(now), CapabilityStatus::Expired);
-        link.expires_at = Some(now + Duration::seconds(1));
+        link.expires_at = Some(now + SignedDuration::from_secs(1));
         assert_eq!(link.status(now), CapabilityStatus::Active);
     }
 
     #[test]
     fn an_exhausted_budget_is_reported_distinctly_from_expiry() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut link = share();
         link.maximum_access_count = Some(3);
         link.access_count = 3;

@@ -8,13 +8,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::Md5;
 use record_store_core::{
     BucketId, ByteRange, Checksum, CoreError, ETag, MultipartUploadState, ObjectId, ObjectKey,
-    ObjectMetadata, ObjectVersionRecord, PayloadFormat, ResolvedByteRange, UploadedPart, VersionId,
-    WriteOrigin,
+    ObjectMetadata, ObjectVersionRecord, PayloadFormat, ResolvedByteRange, Timestamp, UploadedPart,
+    VersionId, WriteOrigin,
 };
 use record_store_metadata::{
     DeleteObjectResult, MetadataError, MetadataRepository, NewDeleteMarker,
@@ -554,7 +553,7 @@ impl ObjectStore for LocalFilesystemStore {
             return Err(error);
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let metadata = ObjectMetadata {
             id: object_id,
             bucket_id: request.bucket_id,
@@ -661,7 +660,7 @@ impl ObjectStore for LocalFilesystemStore {
             checksum,
             payload_format: written.payload_format,
             etag,
-            modified_at: Utc::now(),
+            modified_at: Timestamp::now(),
         };
         match self.metadata.put_multipart_part(&part).await {
             Ok(previous) => {
@@ -1362,7 +1361,7 @@ mod tests {
             content_type: None,
             custom_metadata: Default::default(),
             object_lock: None,
-            initiated_at: chrono::Utc::now(),
+            initiated_at: Timestamp::now(),
             state: record_store_core::MultipartUploadState::Active,
         };
         metadata
@@ -1420,7 +1419,7 @@ mod tests {
             content_type: None,
             custom_metadata: Default::default(),
             object_lock: None,
-            initiated_at: chrono::Utc::now(),
+            initiated_at: Timestamp::now(),
             state: record_store_core::MultipartUploadState::Active,
         };
         metadata
@@ -1454,7 +1453,7 @@ mod tests {
             content_type: None,
             custom_metadata: Default::default(),
             object_lock: None,
-            initiated_at: chrono::Utc::now(),
+            initiated_at: Timestamp::now(),
             state: record_store_core::MultipartUploadState::Active,
         };
         metadata

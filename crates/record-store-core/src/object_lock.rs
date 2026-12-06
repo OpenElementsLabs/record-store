@@ -5,7 +5,6 @@
 //! two are one value rather than two optional fields, and the only way to build
 //! a duration is through a constructor that bounds it.
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -49,14 +48,14 @@ pub struct Retention {
     /// Whether an authorized bypass exists.
     pub mode: RetentionMode,
     /// The instant the version stops being retained.
-    pub retain_until: DateTime<Utc>,
+    pub retain_until: Timestamp,
 }
 
 impl Retention {
     /// Returns whether this retention still holds at the given instant.
     #[must_use]
-    pub const fn is_active_at(&self, now: DateTime<Utc>) -> bool {
-        self.retain_until.timestamp_micros() > now.timestamp_micros()
+    pub fn is_active_at(&self, now: Timestamp) -> bool {
+        self.retain_until.unix_micros() > now.unix_micros()
     }
 }
 
@@ -89,7 +88,7 @@ impl ObjectLockState {
     /// can actually clear; telling them about a retention date they cannot
     /// change while a hold is also present would send them the wrong way.
     #[must_use]
-    pub fn deletion_block_at(&self, now: DateTime<Utc>) -> Option<LockBlock> {
+    pub fn deletion_block_at(&self, now: Timestamp) -> Option<LockBlock> {
         if self.legal_hold {
             return Some(LockBlock::LegalHold);
         }
@@ -114,7 +113,7 @@ pub enum LockBlock {
         /// Whether a bypass could exist for it.
         mode: RetentionMode,
         /// When the retention expires.
-        retain_until: DateTime<Utc>,
+        retain_until: Timestamp,
     },
 }
 
@@ -197,7 +196,7 @@ impl ObjectLockState {
     pub fn with_retention(
         self,
         requested: Option<Retention>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         governance_bypass: bool,
     ) -> Result<Self, LockChangeRefused> {
         let Some(current) = self.retention.filter(|current| current.is_active_at(now)) else {
@@ -310,20 +309,18 @@ impl RetentionPeriod {
     /// Returns the retain-until date this period produces from a write time.
     ///
     /// Both bounds are small enough that the multiplication cannot overflow a
-    /// `Duration`, and the checked addition covers a base date near the end of
+    /// `SignedDuration`, and the checked addition covers a base date near the end of
     /// the representable range.
-    pub fn retain_until_from(self, written_at: DateTime<Utc>) -> Result<DateTime<Utc>, CoreError> {
+    pub fn retain_until_from(self, written_at: Timestamp) -> Result<Timestamp, CoreError> {
         let days = match self {
             Self::Days(value) => i64::from(value),
             Self::Years(value) => i64::from(value) * Self::DAYS_PER_YEAR,
         };
-        written_at
-            .checked_add_signed(Duration::days(days))
-            .ok_or_else(|| {
-                CoreError::InvalidObjectLock(
-                    "retention period does not fit in a representable date".into(),
-                )
-            })
+        written_at.checked_add(time::days(days)).ok_or_else(|| {
+            CoreError::InvalidObjectLock(
+                "retention period does not fit in a representable date".into(),
+            )
+        })
     }
 }
 
@@ -370,10 +367,7 @@ impl ObjectLockConfiguration {
     }
 
     /// Returns the lock state a version written now would start with.
-    pub fn initial_state_at(
-        &self,
-        written_at: DateTime<Utc>,
-    ) -> Result<ObjectLockState, CoreError> {
+    pub fn initial_state_at(&self, written_at: Timestamp) -> Result<ObjectLockState, CoreError> {
         let retention = self
             .default_retention
             .map(|default| {
@@ -396,17 +390,17 @@ mod tests {
 
     #[test]
     fn a_legal_hold_blocks_deletion_in_either_mode_and_without_any_retention() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         for retention in [
             None,
             Some(Retention {
                 mode: RetentionMode::Governance,
                 // Already expired: the hold is doing all the work.
-                retain_until: now - Duration::days(1),
+                retain_until: now - time::days(1),
             }),
             Some(Retention {
                 mode: RetentionMode::Compliance,
-                retain_until: now - Duration::days(1),
+                retain_until: now - time::days(1),
             }),
         ] {
             let state = ObjectLockState {
@@ -419,11 +413,11 @@ mod tests {
 
     #[test]
     fn an_elapsed_retention_stops_blocking_while_a_future_one_still_blocks() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let elapsed = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Compliance,
-                retain_until: now - Duration::seconds(1),
+                retain_until: now - SignedDuration::from_secs(1),
             }),
             legal_hold: false,
         };
@@ -432,7 +426,7 @@ mod tests {
         let pending = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Compliance,
-                retain_until: now + Duration::seconds(1),
+                retain_until: now + SignedDuration::from_secs(1),
             }),
             legal_hold: false,
         };
@@ -449,7 +443,7 @@ mod tests {
     /// and a legal hold never can.
     #[test]
     fn only_governance_retention_is_bypassable() {
-        let retain_until = Utc::now() + Duration::days(1);
+        let retain_until = Timestamp::now() + time::days(1);
         assert!(
             LockBlock::Retention {
                 mode: RetentionMode::Governance,
@@ -471,21 +465,21 @@ mod tests {
     /// the mode means nothing.
     #[test]
     fn a_running_compliance_retention_refuses_every_release_including_with_bypass() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Compliance,
-                retain_until: now + Duration::days(10),
+                retain_until: now + time::days(10),
             }),
             legal_hold: false,
         };
         let shortened = Some(Retention {
             mode: RetentionMode::Compliance,
-            retain_until: now + Duration::days(1),
+            retain_until: now + time::days(1),
         });
         let downgraded = Some(Retention {
             mode: RetentionMode::Governance,
-            retain_until: now + Duration::days(100),
+            retain_until: now + time::days(100),
         });
         for requested in [shortened, downgraded, None] {
             for bypass in [false, true] {
@@ -500,17 +494,17 @@ mod tests {
 
     #[test]
     fn a_compliance_retention_may_always_be_extended() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Compliance,
-                retain_until: now + Duration::days(10),
+                retain_until: now + time::days(10),
             }),
             legal_hold: false,
         };
         let extended = Retention {
             mode: RetentionMode::Compliance,
-            retain_until: now + Duration::days(11),
+            retain_until: now + time::days(11),
         };
         assert_eq!(
             state
@@ -523,17 +517,17 @@ mod tests {
 
     #[test]
     fn a_governance_retention_is_shortened_only_with_a_bypass() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Governance,
-                retain_until: now + Duration::days(10),
+                retain_until: now + time::days(10),
             }),
             legal_hold: false,
         };
         let shortened = Some(Retention {
             mode: RetentionMode::Governance,
-            retain_until: now + Duration::days(1),
+            retain_until: now + time::days(1),
         });
         assert_eq!(
             state.with_retention(shortened, now, false),
@@ -552,17 +546,17 @@ mod tests {
     /// tightening and must not itself need the escape hatch to perform.
     #[test]
     fn raising_governance_to_compliance_needs_no_bypass() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Governance,
-                retain_until: now + Duration::days(10),
+                retain_until: now + time::days(10),
             }),
             legal_hold: false,
         };
         let raised = Retention {
             mode: RetentionMode::Compliance,
-            retain_until: now + Duration::days(10),
+            retain_until: now + time::days(10),
         };
         assert_eq!(
             state
@@ -577,11 +571,11 @@ mod tests {
     /// promised. Afterwards the version is ordinary again.
     #[test]
     fn an_elapsed_compliance_retention_no_longer_constrains_a_change() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = ObjectLockState {
             retention: Some(Retention {
                 mode: RetentionMode::Compliance,
-                retain_until: now - Duration::seconds(1),
+                retain_until: now - SignedDuration::from_secs(1),
             }),
             legal_hold: false,
         };
@@ -593,10 +587,10 @@ mod tests {
 
     #[test]
     fn a_legal_hold_toggles_independently_of_any_retention() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let retention = Some(Retention {
             mode: RetentionMode::Compliance,
-            retain_until: now + Duration::days(5),
+            retain_until: now + time::days(5),
         });
         let held = ObjectLockState {
             retention,
@@ -614,14 +608,14 @@ mod tests {
     /// clock, so this predicate decides when the watermark is consulted.
     #[test]
     fn only_protection_adding_changes_count_as_tightening() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let short = Retention {
             mode: RetentionMode::Governance,
-            retain_until: now + Duration::days(1),
+            retain_until: now + time::days(1),
         };
         let long = Retention {
             mode: RetentionMode::Governance,
-            retain_until: now + Duration::days(2),
+            retain_until: now + time::days(2),
         };
         let unlocked = ObjectLockState::default();
         let retained = ObjectLockState {
@@ -669,18 +663,18 @@ mod tests {
 
     #[test]
     fn a_year_is_counted_as_three_hundred_and_sixty_five_days() {
-        let written_at = Utc::now();
+        let written_at = Timestamp::now();
         assert_eq!(
             RetentionPeriod::Years(2)
                 .retain_until_from(written_at)
                 .expect("retain until"),
-            written_at + Duration::days(730)
+            written_at + time::days(730)
         );
     }
 
     #[test]
     fn a_bucket_default_materializes_onto_a_version_at_write_time() {
-        let written_at = Utc::now();
+        let written_at = Timestamp::now();
         let configuration = ObjectLockConfiguration {
             default_retention: Some(DefaultRetention {
                 mode: RetentionMode::Governance,
@@ -692,7 +686,7 @@ mod tests {
             .expect("initial state");
         let retention = state.retention.expect("retention");
         assert_eq!(retention.mode, RetentionMode::Governance);
-        assert_eq!(retention.retain_until, written_at + Duration::days(30));
+        assert_eq!(retention.retain_until, written_at + time::days(30));
         // A default never places a hold: that is always an explicit act.
         assert!(!state.legal_hold);
     }
@@ -700,7 +694,7 @@ mod tests {
     #[test]
     fn a_bucket_with_lock_enabled_and_no_default_leaves_versions_unlocked() {
         let state = ObjectLockConfiguration::default()
-            .initial_state_at(Utc::now())
+            .initial_state_at(Timestamp::now())
             .expect("initial state");
         assert!(state.is_unlocked());
     }

@@ -1,12 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
-use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, ByteRange, MultipartUpload, MultipartUploadState,
-    ObjectId, ObjectKey, OrganizationId, PartNumber, PayloadFormat, UploadId, VersioningState,
-    WriteOrigin,
+    ObjectId, ObjectKey, OrganizationId, PartNumber, PayloadFormat, Timestamp, UploadId,
+    VersioningState, WriteOrigin,
 };
 use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
 use record_store_storage::{
@@ -33,7 +32,7 @@ async fn store() -> (
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new("integration-bucket").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -477,7 +476,7 @@ async fn envelope_encryption_streams_ranges_survives_restart_and_detects_tamperi
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new("encrypted-bucket").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -619,7 +618,7 @@ async fn envelope_encryption_covers_durable_multipart_parts_and_completion() {
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new("encrypted-multipart").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -638,7 +637,7 @@ async fn envelope_encryption_covers_durable_multipart_parts_and_completion() {
         content_type: None,
         custom_metadata: BTreeMap::new(),
         object_lock: None,
-        initiated_at: Utc::now(),
+        initiated_at: Timestamp::now(),
         state: MultipartUploadState::Active,
     };
     repository
@@ -849,7 +848,7 @@ async fn a_historical_version_read_verifies_its_committed_digest() {
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new("versioned-bucket").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Enabled,
         quota: BucketQuota::default(),
         storage_class: None,
@@ -912,7 +911,7 @@ async fn a_multipart_completion_refuses_a_part_whose_stored_bytes_changed() {
         content_type: None,
         custom_metadata: BTreeMap::new(),
         object_lock: None,
-        initiated_at: Utc::now(),
+        initiated_at: Timestamp::now(),
         state: MultipartUploadState::Active,
     };
     repository
@@ -977,7 +976,7 @@ async fn an_encrypted_payload_detects_an_edit_on_whole_and_ranged_reads() {
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new("encrypted-bucket").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,

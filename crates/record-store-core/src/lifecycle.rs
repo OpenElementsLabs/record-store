@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -12,8 +11,8 @@ pub struct LifecycleRule {
     pub enabled: bool,
     pub expiration: Option<ExpirationDays>,
     pub noncurrent_version_expiration: Option<ExpirationDays>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl LifecycleRule {

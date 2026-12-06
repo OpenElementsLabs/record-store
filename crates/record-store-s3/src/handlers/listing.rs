@@ -443,12 +443,12 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::test_support::*;
-    use chrono::Utc;
+    use record_store_core::Timestamp;
 
     #[tokio::test]
     async fn list_objects_v2_continuation_is_bounded_and_lossless() {
         let (_directory, application, _credentials) = test_router().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let created = application
             .clone()
             .oneshot(signed_request(

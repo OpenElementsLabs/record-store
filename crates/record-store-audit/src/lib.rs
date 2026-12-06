@@ -3,8 +3,7 @@
 use std::{collections::BTreeMap, fmt::Display, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use record_store_core::{AuditEventId, DEFAULT_CACHE_BYTES, open_database_with_cache};
+use record_store_core::{AuditEventId, DEFAULT_CACHE_BYTES, Timestamp, open_database_with_cache};
 use redb::{Database, ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -59,7 +58,7 @@ pub enum AuditResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub event_id: AuditEventId,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub request_id: Option<String>,
     pub principal: String,
     pub credential_id: Option<uuid::Uuid>,
@@ -79,8 +78,8 @@ pub struct AuditEvent {
 /// time range rather than relying on a filter to make the scan cheaper.
 #[derive(Debug, Clone, Default)]
 pub struct AuditQuery {
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
     pub principal: Option<String>,
     pub operation: Option<String>,
     pub resource_prefix: Option<String>,
@@ -89,7 +88,7 @@ pub struct AuditQuery {
     pub source_ip: Option<String>,
     /// Exact request identifier, for tracing one operation end to end.
     pub request_id: Option<String>,
-    pub after: Option<(DateTime<Utc>, AuditEventId)>,
+    pub after: Option<(Timestamp, AuditEventId)>,
     pub limit: usize,
 }
 
@@ -99,7 +98,7 @@ pub struct AuditPage {
     pub events: Vec<AuditEvent>,
     /// Where to resume. Present whenever the range was not walked to its end,
     /// including when the scan budget ran out before the page filled.
-    pub next: Option<(DateTime<Utc>, AuditEventId)>,
+    pub next: Option<(Timestamp, AuditEventId)>,
     /// Whether the scan stopped on its own budget rather than on the page
     /// limit or the end of the range.
     ///
@@ -518,7 +517,7 @@ impl AuditRepository for RedbAuditRepository {
             let mut scan_truncated = false;
             // Where the scan actually reached, which is not where the page
             // ends: a filter can reject every record the budget was spent on.
-            let mut last_scanned: Option<(DateTime<Utc>, AuditEventId)> = None;
+            let mut last_scanned: Option<(Timestamp, AuditEventId)> = None;
             for (scanned, entry) in table
                 .range(start.as_slice()..end.as_slice())
                 .map_err(|error| backend("range events", error))?
@@ -710,15 +709,13 @@ impl AuditRepository for RedbAuditRepository {
 fn event_key(event: &AuditEvent) -> Vec<u8> {
     event_key_parts(event.timestamp, event.event_id)
 }
-fn event_key_parts(time: DateTime<Utc>, id: AuditEventId) -> Vec<u8> {
+fn event_key_parts(time: Timestamp, id: AuditEventId) -> Vec<u8> {
     let mut key = time_prefix(time);
     key.extend_from_slice(id.as_uuid().as_bytes());
     key
 }
-fn time_prefix(time: DateTime<Utc>) -> Vec<u8> {
-    (time.timestamp_micros().max(0) as u64)
-        .to_be_bytes()
-        .to_vec()
+fn time_prefix(time: Timestamp) -> Vec<u8> {
+    (time.unix_micros().max(0) as u64).to_be_bytes().to_vec()
 }
 fn backend(operation: &'static str, error: impl Display) -> AuditError {
     AuditError::Database {
@@ -730,6 +727,7 @@ fn backend(operation: &'static str, error: impl Display) -> AuditError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use record_store_core::{SignedDuration, Timestamp};
     /// Group commit batches concurrent appends into one transaction.
     /// However they are batched, the chain must come out exactly as if they had
     /// been appended one at a time: every event present once, sequences gapless,
@@ -745,7 +743,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 let event = AuditEvent {
                     event_id: AuditEventId::new(),
-                    timestamp: Utc::now(),
+                    timestamp: Timestamp::now(),
                     request_id: Some(format!("request-{index}")),
                     principal: "service:test".into(),
                     credential_id: None,
@@ -798,7 +796,7 @@ mod tests {
         let path = dir.path().join("audit.redb");
         let event = AuditEvent {
             event_id: AuditEventId::new(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             request_id: Some("request".into()),
             principal: "service:test".into(),
             credential_id: None,
@@ -830,7 +828,7 @@ mod tests {
             .await
             .expect("open audit");
 
-        let base = Utc::now();
+        let base = Timestamp::now();
         for (index, (ip, request)) in [
             (Some("10.0.0.1"), Some("req-a")),
             (Some("10.0.0.2"), Some("req-a")),
@@ -843,7 +841,7 @@ mod tests {
             repository
                 .append(&AuditEvent {
                     event_id: AuditEventId::new(),
-                    timestamp: base + chrono::Duration::seconds(index as i64),
+                    timestamp: base + SignedDuration::from_secs(index as i64),
                     request_id: request.map(str::to_owned),
                     principal: "ingest".into(),
                     credential_id: None,

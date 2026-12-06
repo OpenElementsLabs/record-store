@@ -1,11 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
-use chrono::Utc;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures_util::{TryStreamExt, stream};
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, ByteRange, ObjectKey, OrganizationId,
+    Bucket, BucketId, BucketName, BucketQuota, ByteRange, ObjectKey, OrganizationId, Timestamp,
     VersioningState, WriteOrigin,
 };
 use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
@@ -32,7 +31,7 @@ async fn create_fixture(encrypted: bool) -> Fixture {
         id: BucketId::new(),
         organization_id: OrganizationId::new(),
         name: BucketName::new("benchmark-bucket").expect("bucket name"),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         versioning: VersioningState::Disabled,
         quota: BucketQuota::default(),
         storage_class: None,

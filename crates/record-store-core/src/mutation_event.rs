@@ -14,11 +14,10 @@
 //! These types live here, below both the catalog that writes the row and the
 //! outbox that drains it, so neither has to depend on the other.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{EventId, VersionId};
+use crate::{EventId, Timestamp, VersionId};
 
 /// Stable storage-event names intended for integrations.
 ///
@@ -118,7 +117,7 @@ pub struct MutationEvent {
     /// What happened.
     pub event_type: StorageEventType,
     /// When the mutation committed.
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     /// Bucket name, as a subscriber knows it.
     pub bucket: String,
     /// Object key, for events that name one.
@@ -140,7 +139,7 @@ impl MutationEvent {
     pub fn derive_id(
         sequence: u64,
         event_type: StorageEventType,
-        occurred_at: DateTime<Utc>,
+        occurred_at: Timestamp,
         bucket: &str,
         key: Option<&str>,
         version_id: Option<VersionId>,
@@ -149,7 +148,7 @@ impl MutationEvent {
         material.extend_from_slice(&sequence.to_be_bytes());
         material.extend_from_slice(event_type.as_str().as_bytes());
         material.push(0);
-        material.extend_from_slice(&occurred_at.timestamp_micros().to_be_bytes());
+        material.extend_from_slice(&occurred_at.unix_micros().to_be_bytes());
         material.extend_from_slice(bucket.as_bytes());
         material.push(0);
         if let Some(key) = key {
@@ -166,13 +165,14 @@ impl MutationEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Timestamp;
 
     /// Two members applying the same log entry must journal the same event, or
     /// the replicated state machine is not deterministic and a snapshot taken on
     /// one member disagrees with another member's replayed state.
     #[test]
     fn a_derived_event_identifier_depends_only_on_the_event() {
-        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let at = Timestamp::from_unix_seconds(1_700_000_000).expect("timestamp");
         let version = VersionId::new();
         let first = MutationEvent::derive_id(
             7,
@@ -200,7 +200,7 @@ mod tests {
     /// identifier would drop one of them.
     #[test]
     fn different_events_derive_different_identifiers() {
-        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let at = Timestamp::from_unix_seconds(1_700_000_000).expect("timestamp");
         let base = MutationEvent::derive_id(
             7,
             StorageEventType::ObjectCreated,

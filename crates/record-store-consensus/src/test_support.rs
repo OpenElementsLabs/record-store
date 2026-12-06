@@ -7,16 +7,19 @@
 
 use std::sync::Arc;
 
-use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::error::{NetworkError, RPCError, RaftError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory};
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
 use tempfile::TempDir;
 
-use crate::types::{MemberId, MemberNode, RecordStoreTypeConfig};
+use crate::types::{MemberId, MemberNode, RecordStoreTypeConfig, SnapshotData};
 use crate::{ConsensusSettings, MetadataConsensus};
+
+type Config = RecordStoreTypeConfig;
 
 /// A transport no single-member cluster should ever reach for.
 pub(crate) struct UnreachablePeers;
@@ -24,9 +27,7 @@ pub(crate) struct UnreachablePeers;
 /// The connection the stub factory hands out.
 pub(crate) struct NoPeer;
 
-fn unreachable<E: std::error::Error + 'static>(
-    error: E,
-) -> RPCError<MemberId, MemberNode, RaftError<MemberId>> {
+fn unreachable<E: std::error::Error + 'static>(error: E) -> RPCError<Config, RaftError<Config>> {
     RPCError::Unreachable(Unreachable::new(&error))
 }
 
@@ -34,41 +35,40 @@ fn refused() -> std::io::Error {
     std::io::Error::other("a single-member cluster has no peers to contact")
 }
 
-impl RaftNetwork<RecordStoreTypeConfig> for NoPeer {
+impl RaftNetwork<Config> for NoPeer {
     async fn append_entries(
         &mut self,
-        _request: AppendEntriesRequest<RecordStoreTypeConfig>,
+        _request: AppendEntriesRequest<Config>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>>
-    {
+    ) -> Result<AppendEntriesResponse<Config>, RPCError<Config, RaftError<Config>>> {
         Err(unreachable(refused()))
     }
 
     async fn vote(
         &mut self,
-        _request: VoteRequest<MemberId>,
+        _request: VoteRequest<Config>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<MemberId>, RPCError<MemberId, MemberNode, RaftError<MemberId>>> {
+    ) -> Result<VoteResponse<Config>, RPCError<Config, RaftError<Config>>> {
         Err(unreachable(refused()))
     }
 
     async fn install_snapshot(
         &mut self,
-        _request: InstallSnapshotRequest<RecordStoreTypeConfig>,
+        _request: InstallSnapshotRequest<Config>,
         _option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<MemberId>,
-        RPCError<MemberId, MemberNode, RaftError<MemberId, InstallSnapshotError>>,
+        InstallSnapshotResponse<Config>,
+        RPCError<Config, RaftError<Config, InstallSnapshotError>>,
     > {
         Err(RPCError::Network(NetworkError::new(&refused())))
     }
 }
 
-impl RaftNetworkFactory<RecordStoreTypeConfig> for UnreachablePeers {
-    type Network = NoPeer;
+impl RaftNetworkFactory<Config> for UnreachablePeers {
+    type Network = Adapter<Config, NoPeer, SnapshotData>;
 
     async fn new_client(&mut self, _target: MemberId, _node: &MemberNode) -> Self::Network {
-        NoPeer
+        NoPeer.into_v2()
     }
 }
 

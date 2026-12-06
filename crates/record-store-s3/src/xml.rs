@@ -1,7 +1,6 @@
-use chrono::{DateTime, Utc};
 use record_store_core::{
     CoreError, CorsConfiguration, CorsMethod, CorsPattern, CorsRule, DefaultRetention,
-    ObjectLockConfiguration, Retention, RetentionMode, RetentionPeriod,
+    ObjectLockConfiguration, Retention, RetentionMode, RetentionPeriod, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -608,17 +607,15 @@ pub(crate) fn parse_legal_hold(value: &str) -> Result<bool, CoreError> {
 /// S3 sends ISO 8601 here rather than the RFC 1123 form used by HTTP date
 /// headers, and clients vary in how many fractional digits they include, so
 /// this accepts any RFC 3339 instant and normalizes it to UTC.
-pub(crate) fn parse_retain_until(value: &str) -> Result<DateTime<Utc>, CoreError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|parsed| parsed.with_timezone(&Utc))
-        .map_err(|_| {
-            CoreError::InvalidObjectLock(format!(
-                "retain-until date is not an RFC 3339 instant: {value}"
-            ))
-        })
+pub(crate) fn parse_retain_until(value: &str) -> Result<Timestamp, CoreError> {
+    Timestamp::parse_rfc3339(value).map_err(|_| {
+        CoreError::InvalidObjectLock(format!(
+            "retain-until date is not an RFC 3339 instant: {value}"
+        ))
+    })
 }
 
 /// Renders an Object Lock date the way S3 does, with millisecond precision.
-pub(crate) fn format_retain_until(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+pub(crate) fn format_retain_until(value: Timestamp) -> String {
+    value.to_rfc3339_millis()
 }

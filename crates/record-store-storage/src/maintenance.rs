@@ -332,9 +332,8 @@ pub(crate) fn is_recognized_upload_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
 
-    use chrono::Utc;
     use record_store_core::{
-        Bucket, BucketId, BucketName, BucketQuota, ObjectId, ObjectKey, OrganizationId,
+        Bucket, BucketId, BucketName, BucketQuota, ObjectId, ObjectKey, OrganizationId, Timestamp,
         VersioningState,
     };
     use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
@@ -390,7 +389,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new("journal-bucket").expect("bucket"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,

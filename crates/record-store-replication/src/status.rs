@@ -7,13 +7,12 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use chrono::{DateTime, Utc};
 use record_store_cluster::{
     ClusterHealth, ClusterOperation, ClusterUsage, DataHealth, DeviceHealth, DeviceKind,
     DeviceState, NodeState, QuorumStatus,
 };
 use record_store_consensus::{MetadataConsensus, MetadataQuorum};
-use record_store_core::{ClusterId, DeviceId, NodeId};
+use record_store_core::{ClusterId, DeviceId, NodeId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::{context::ClusterContext, runtime::TaskStatus};
@@ -46,9 +45,9 @@ pub struct NodeStatus {
     /// Replica records the node holds.
     pub replicas: u64,
     /// Last accepted heartbeat.
-    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_heartbeat_at: Option<Timestamp>,
     /// When the current state was entered.
-    pub state_changed_at: DateTime<Utc>,
+    pub state_changed_at: Timestamp,
     /// Operator-facing reason for the current state.
     pub state_reason: Option<String>,
     /// Independently managed storage devices on this node.
@@ -164,7 +163,7 @@ pub struct RepairFailure {
     /// The failure as reported by the executing node.
     pub reason: String,
     /// When the task was last updated.
-    pub last_attempt_at: DateTime<Utc>,
+    pub last_attempt_at: Timestamp,
 }
 
 /// How many distinct failures the status document samples.
@@ -194,7 +193,7 @@ pub struct ClusterStatus {
     /// Liveness of this node's supervised background services.
     pub local_tasks: BTreeMap<String, TaskStatus>,
     /// Time the status was assembled.
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 impl ClusterStatus {
@@ -289,7 +288,7 @@ impl ClusterStatus {
             nodes,
             operations,
             local_tasks,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
         })
     }
 
@@ -334,11 +333,11 @@ async fn repair_status(context: &ClusterContext, usage: &ClusterUsage) -> Repair
     let Ok(page) = context.cluster.queued_tasks(TASK_SCAN_LIMIT).await else {
         return status;
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut failures: Vec<RepairFailure> = Vec::new();
     for task in &page.tasks {
         if task.state.active() {
-            let age = now.signed_duration_since(task.created_at).num_seconds();
+            let age = now.duration_since(task.created_at).as_secs();
             status.oldest_task_age_seconds = Some(
                 status
                     .oldest_task_age_seconds

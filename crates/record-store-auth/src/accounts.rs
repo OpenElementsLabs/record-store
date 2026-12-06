@@ -1,8 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
-use record_store_core::{OrganizationId, ServiceAccountId, open_database};
+use record_store_core::{OrganizationId, ServiceAccountId, Timestamp, open_database};
 use redb::{ReadableDatabase, ReadableTable};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -108,8 +107,8 @@ impl CredentialManager {
             name,
             description,
             disabled: false,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         let access_key = format!(
             "SA{}",
@@ -122,7 +121,7 @@ impl CredentialManager {
             service_account_id: account.id,
             key_id: access_key.clone(),
             disabled: false,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             expires_at: None,
         };
         let info = ServiceAccountInfo {
@@ -235,7 +234,7 @@ impl CredentialManager {
                     .ok_or(CredentialStoreError::AccountNotFound)?;
                 let mut record: EncryptedCredentialRecord = serde_json::from_slice(&bytes)?;
                 record.info.account.disabled = !enabled;
-                record.info.account.updated_at = Utc::now();
+                record.info.account.updated_at = Timestamp::now();
                 let info = record.info.clone();
                 let bytes = serde_json::to_vec(&record)?;
                 table
@@ -253,7 +252,7 @@ impl CredentialManager {
     pub async fn rotate_credential(
         &self,
         account_id: ServiceAccountId,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<Timestamp>,
     ) -> Result<IssuedServiceAccount, CredentialStoreError> {
         if !self.explicit_master_key {
             return Err(CredentialStoreError::MasterKeyRequired);
@@ -273,7 +272,7 @@ impl CredentialManager {
             service_account_id: account_id,
             key_id: access_key.clone(),
             disabled: false,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             expires_at,
         };
         let info = ServiceAccountInfo {
@@ -471,8 +470,7 @@ impl CredentialManager {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use record_store_core::OrganizationId;
+    use record_store_core::{OrganizationId, SignedDuration, Timestamp};
     use tempfile::tempdir;
 
     use super::*;
@@ -548,7 +546,7 @@ mod tests {
         let temporary = manager
             .rotate_credential(
                 issued.info.account.id,
-                Some(Utc::now() - chrono::Duration::seconds(1)),
+                Some(Timestamp::now() - SignedDuration::from_secs(1)),
             )
             .await
             .expect("temporary credential");

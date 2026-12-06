@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use record_store_core::Timestamp;
 use record_store_metadata::{METADATA_SCHEMA_VERSION, MetadataRepository, RedbMetadataRepository};
 use redb::{Database, ReadableDatabase, TableDefinition};
 use serde_json::json;
@@ -35,7 +35,7 @@ const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("schema.v1");
 struct Fixture {
     bucket_id: Uuid,
     version_id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 /// Writes a data directory exactly as a schema-4 deployment left it.
@@ -51,9 +51,7 @@ fn write_v4_fixture(directory: &std::path::Path) -> Fixture {
     let bucket_id = Uuid::from_u128(0x4242);
     let object_id = Uuid::from_u128(0x1001);
     let version_id = Uuid::from_u128(0x2002);
-    let created_at = DateTime::parse_from_rfc3339("2026-03-01T10:00:00Z")
-        .expect("fixture timestamp")
-        .with_timezone(&Utc);
+    let created_at = Timestamp::parse_rfc3339("2026-03-01T10:00:00Z").expect("fixture timestamp");
 
     // A v4 bucket record: no `object_lock` key at all.
     let bucket = json!({
@@ -89,8 +87,7 @@ fn write_v4_fixture(directory: &std::path::Path) -> Fixture {
     object_key.extend_from_slice(b"reports/2026-q1.pdf");
     let mut order_key = object_key.clone();
     order_key.push(0);
-    order_key
-        .extend_from_slice(&(u64::MAX - created_at.timestamp_micros().max(0) as u64).to_be_bytes());
+    order_key.extend_from_slice(&(u64::MAX - created_at.unix_micros().max(0) as u64).to_be_bytes());
     order_key.extend_from_slice(version_id.as_bytes());
 
     let write = database.begin_write().expect("begin");

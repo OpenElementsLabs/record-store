@@ -10,8 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::{DateTime, Utc};
-use record_store_core::{ClusterId, NodeId};
+use record_store_core::{ClusterId, NodeId, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -49,10 +48,10 @@ pub struct NodeIdentity {
     #[serde(default = "default_cluster_format")]
     pub cluster_format_version: u32,
     /// First time this identity was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Time the node last bound itself to a cluster.
     #[serde(default)]
-    pub joined_at: Option<DateTime<Utc>>,
+    pub joined_at: Option<Timestamp>,
 }
 
 const fn default_cluster_format() -> u32 {
@@ -62,7 +61,7 @@ const fn default_cluster_format() -> u32 {
 impl NodeIdentity {
     /// Creates a fresh unbound identity.
     #[must_use]
-    pub fn create(now: DateTime<Utc>) -> Self {
+    pub fn create(now: Timestamp) -> Self {
         Self {
             identity_format_version: IDENTITY_FILE_VERSION,
             node_id: NodeId::new(),
@@ -90,7 +89,7 @@ impl NodeIdentity {
         &mut self,
         cluster_id: ClusterId,
         raft_id: RaftNodeId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), IdentityError> {
         match self.cluster_id {
             Some(existing) if existing != cluster_id => Err(IdentityError::ClusterMismatch {
@@ -197,7 +196,7 @@ impl NodeIdentityStore {
     ///
     /// A restart therefore reuses the same [`NodeId`] instead of generating a
     /// new one, which is what keeps replica placement metadata meaningful.
-    pub fn load_or_create(&self, now: DateTime<Utc>) -> Result<NodeIdentity, IdentityError> {
+    pub fn load_or_create(&self, now: Timestamp) -> Result<NodeIdentity, IdentityError> {
         if let Some(identity) = self.load()? {
             return Ok(identity);
         }
@@ -267,7 +266,7 @@ impl NodeIdentityStore {
         &self,
         cluster_id: ClusterId,
         raft_id: RaftNodeId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<NodeIdentity, IdentityError> {
         let mut identity = self.load_or_create(now)?;
         identity.bind(cluster_id, raft_id, now)?;
@@ -318,16 +317,17 @@ fn write_atomically(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use record_store_core::Timestamp;
 
     #[test]
     fn identity_survives_restart() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
         let first = store
-            .load_or_create(Utc::now())
+            .load_or_create(Timestamp::now())
             .expect("create node identity");
         let second = store
-            .load_or_create(Utc::now())
+            .load_or_create(Timestamp::now())
             .expect("reload node identity");
         assert_eq!(first.node_id, second.node_id);
         assert_eq!(first.created_at, second.created_at);
@@ -339,13 +339,17 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
         let cluster = ClusterId::new();
-        let bound = store.bind(cluster, 7, Utc::now()).expect("bind identity");
+        let bound = store
+            .bind(cluster, 7, Timestamp::now())
+            .expect("bind identity");
         assert_eq!(bound.cluster_id, Some(cluster));
         assert_eq!(bound.raft_id, Some(7));
-        let rebound = store.bind(cluster, 7, Utc::now()).expect("rebind identity");
+        let rebound = store
+            .bind(cluster, 7, Timestamp::now())
+            .expect("rebind identity");
         assert_eq!(rebound.node_id, bound.node_id);
         let error = store
-            .bind(ClusterId::new(), 7, Utc::now())
+            .bind(ClusterId::new(), 7, Timestamp::now())
             .expect_err("foreign cluster must be refused");
         assert!(matches!(error, IdentityError::ClusterMismatch { .. }));
     }
@@ -355,9 +359,11 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
         let cluster = ClusterId::new();
-        store.bind(cluster, 1, Utc::now()).expect("bind identity");
+        store
+            .bind(cluster, 1, Timestamp::now())
+            .expect("bind identity");
         let error = store
-            .bind(cluster, 2, Utc::now())
+            .bind(cluster, 2, Timestamp::now())
             .expect_err("member reassignment must be refused");
         assert!(matches!(error, IdentityError::MemberMismatch { .. }));
     }
@@ -376,7 +382,7 @@ mod tests {
     fn an_identity_is_created_once_and_reloaded_thereafter() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let first = store.load_or_create(now).expect("create");
         let second = store.load_or_create(now).expect("reload");
@@ -391,7 +397,7 @@ mod tests {
     fn binding_to_the_same_cluster_twice_is_idempotent() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cluster_id = ClusterId::new();
 
         let bound = store.bind(cluster_id, 1, now).expect("bind");
@@ -409,7 +415,7 @@ mod tests {
     fn a_node_already_bound_refuses_a_different_cluster() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
-        let now = Utc::now();
+        let now = Timestamp::now();
         store.bind(ClusterId::new(), 1, now).expect("bind");
 
         let error = store
@@ -427,7 +433,7 @@ mod tests {
     fn a_bound_node_refuses_a_different_member_identifier() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cluster_id = ClusterId::new();
         store.bind(cluster_id, 1, now).expect("bind");
 
@@ -446,7 +452,7 @@ mod tests {
     fn a_corrupt_identity_file_is_reported_rather_than_replaced() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = NodeIdentityStore::new(directory.path());
-        store.load_or_create(Utc::now()).expect("create");
+        store.load_or_create(Timestamp::now()).expect("create");
         std::fs::write(store.path(), b"{ not json").expect("corrupt the file");
 
         assert!(

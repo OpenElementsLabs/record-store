@@ -9,6 +9,7 @@
 use std::net::SocketAddr;
 
 use record_store_config::{Config, SecretValue};
+use record_store_core::{SignedDuration, Timestamp};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -372,7 +373,7 @@ async fn an_expired_share_and_an_exhausted_one_both_stop_working() {
             "contract.txt",
             json!({
                 "label": "Already gone",
-                "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
+                "expires_at": (Timestamp::now() + SignedDuration::from_secs(1)).to_rfc3339(),
             }),
         )
         .await;

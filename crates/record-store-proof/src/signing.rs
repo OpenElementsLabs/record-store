@@ -92,13 +92,13 @@ impl BundleSigner {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
 
     use super::*;
     use crate::bundle::{
         BUNDLE_FORMAT, BUNDLE_FORMAT_VERSION, History, HistoryUnavailable, ObjectIdentity,
         PayloadDigest,
     };
+    use record_store_core::Timestamp;
 
     fn bundle() -> ProofBundle {
         ProofBundle {
@@ -110,7 +110,7 @@ mod tests {
                 version_id: "0191d0f4-0000-7000-8000-000000000001".into(),
                 size: 11,
                 content_type: Some("application/pdf".into()),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             },
             payload: PayloadDigest {
                 sha256: hex::encode([3_u8; 32]),

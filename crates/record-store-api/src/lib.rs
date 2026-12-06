@@ -57,7 +57,7 @@ use record_store_audit::{
 use record_store_auth::CredentialManager;
 use record_store_config::DeploymentMode;
 use record_store_consensus::MetadataConsensus;
-use record_store_core::{OrganizationId, TrustedProxies};
+use record_store_core::{OrganizationId, Timestamp, TrustedProxies};
 use record_store_events::EventRepository;
 use record_store_metadata::MetadataRepository;
 use record_store_replication::{ClusterContext, ClusterOperations, ClusterStatus, TaskHealth};
@@ -236,7 +236,7 @@ impl AppState {
             sharing: None,
             sharing_metrics: Arc::new(SharingMetrics::default()),
             proof_signer: None,
-            metrics_history: Arc::new(crate::history::MetricsHistory::new(chrono::Utc::now())),
+            metrics_history: Arc::new(crate::history::MetricsHistory::new(Timestamp::now())),
             trusted_proxies: Arc::new(TrustedProxies::default()),
         }
     }
@@ -872,7 +872,7 @@ async fn request_context(
             Some(AuditIntent(intent)) => outcome_event(intent, result),
             None => AuditEvent {
                 event_id: record_store_core::AuditEventId::new(),
-                timestamp: chrono::Utc::now(),
+                timestamp: Timestamp::now(),
                 request_id: Some(request_id.to_string()),
                 principal: response
                     .extensions()

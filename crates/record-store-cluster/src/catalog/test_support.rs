@@ -1,7 +1,6 @@
 //! Shared fixtures for cluster catalog tests.
 
-use chrono::Utc;
-use record_store_core::{ClusterId, NodeId};
+use record_store_core::{ClusterId, NodeId, SignedDuration, Timestamp};
 
 use crate::catalog::ClusterCatalog;
 use crate::command::{ClusterCommand, ClusterIdentity};
@@ -21,7 +20,7 @@ pub(crate) fn identity() -> ClusterIdentity {
     ClusterIdentity {
         cluster_id: ClusterId::new(),
         cluster_format_version: CLUSTER_FORMAT_VERSION,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         recovery_generation: 0,
         recovery_id: None,
         recovered_at: None,
@@ -44,7 +43,7 @@ pub(crate) fn registration() -> NodeRegistration {
             temporary_bytes: 0,
         },
         devices: Vec::new(),
-        started_at: Utc::now(),
+        started_at: Timestamp::now(),
     }
 }
 
@@ -61,7 +60,7 @@ pub(crate) async fn initialized() -> (tempfile::TempDir, ClusterCatalog) {
 }
 
 /// Registers a node and returns its identifier.
-pub(crate) async fn register(catalog: &ClusterCatalog, now: chrono::DateTime<Utc>) -> NodeId {
+pub(crate) async fn register(catalog: &ClusterCatalog, now: Timestamp) -> NodeId {
     let registration = registration();
     let node_id = registration.node_id;
     catalog
@@ -75,15 +74,12 @@ pub(crate) async fn register(catalog: &ClusterCatalog, now: chrono::DateTime<Utc
 }
 
 /// Builds a join token record with the supplied bounds.
-pub(crate) fn join_token(
-    now: chrono::DateTime<Utc>,
-    maximum_uses: u32,
-) -> crate::credentials::JoinToken {
+pub(crate) fn join_token(now: Timestamp, maximum_uses: u32) -> crate::credentials::JoinToken {
     crate::credentials::JoinToken {
         id: record_store_core::JoinTokenId::new(),
         token_digest: [7_u8; 32],
         created_at: now,
-        expires_at: now + chrono::Duration::hours(1),
+        expires_at: now + SignedDuration::from_hours(1),
         maximum_uses,
         uses: 0,
         revoked: false,
@@ -95,7 +91,7 @@ pub(crate) fn join_token(
 pub(crate) fn operation(
     kind: crate::tasks::ClusterOperationKind,
     node_id: NodeId,
-    now: chrono::DateTime<Utc>,
+    now: Timestamp,
 ) -> crate::tasks::ClusterOperation {
     crate::tasks::ClusterOperation {
         id: record_store_core::ClusterOperationId::new(),

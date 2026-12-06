@@ -8,7 +8,6 @@
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use chrono::{DateTime, Utc};
 use record_store_cluster::{
     ClusterCommand, ClusterOperationKind, ClusterOperationState, ClusterTopology,
     DecommissionSafety, ObjectPlacementRequest, OperationProgress, PayloadPlacement,
@@ -16,7 +15,7 @@ use record_store_cluster::{
     ReplicaTaskState, evaluate_node, plan_rebalance,
 };
 use record_store_consensus::{ClusterWrite, MetadataConsensus};
-use record_store_core::{NodeId, ObjectId};
+use record_store_core::{NodeId, ObjectId, Timestamp};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -110,7 +109,7 @@ impl Coordinator {
     pub async fn detect_failures(&self) -> Result<(), String> {
         let topology = self.context.topology().await.map_err(display)?;
         let policy = topology.config.failure_detection;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for node in &topology.nodes {
             let Some(transition) = evaluate_node(node, &policy, now) else {
                 continue;
@@ -141,7 +140,7 @@ impl Coordinator {
             .queued_tasks(self.settings.scan_batch)
             .await
             .map_err(display)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for task in page.tasks {
             if task.lease_expired(now) {
                 info!(task = %task.id, "reclaiming a movement task whose lease expired");
@@ -321,7 +320,7 @@ impl Coordinator {
                 kind,
                 priority,
                 placement.size,
-                Utc::now(),
+                Timestamp::now(),
             )
             .with_target(Some(target_node))
             .with_target_device(Some(target_device))
@@ -346,7 +345,7 @@ impl Coordinator {
                     ReplicaTaskKind::Delete,
                     ReplicaTaskPriority::Normal,
                     0,
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .with_source(Some(*node_id));
                 self.apply(ClusterCommand::EnqueueTask {
@@ -360,7 +359,7 @@ impl Coordinator {
             .cluster
             .purgeable_tombstones(
                 config.tombstone_retention_hours,
-                Utc::now(),
+                Timestamp::now(),
                 self.settings.tombstone_batch,
             )
             .await
@@ -434,7 +433,7 @@ impl Coordinator {
                     node_id,
                     state: record_store_cluster::NodeState::Decommissioned,
                     reason: Some("decommission completed".into()),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 })
                 .await?;
                 if let Err(error) = self.retire_membership(node_id).await {
@@ -452,7 +451,7 @@ impl Coordinator {
                 state,
                 progress,
                 message,
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await?;
         }
@@ -529,7 +528,7 @@ impl Coordinator {
                 ..operation.progress
             },
             message: Some(format!("{outstanding} movement(s) outstanding")),
-            at: Utc::now(),
+            at: Timestamp::now(),
         })
         .await
     }
@@ -572,7 +571,7 @@ impl Coordinator {
                 ReplicaTaskKind::Rebalance,
                 ReplicaTaskPriority::Low,
                 movement.size,
-                Utc::now(),
+                Timestamp::now(),
             )
             .with_source(Some(movement.source_node))
             .with_source_device(Some(movement.source_device))
@@ -740,6 +739,6 @@ pub fn coordination_interval(topology: &ClusterTopology) -> Duration {
 
 /// Returns the last time a node was seen, for operator-facing output.
 #[must_use]
-pub fn last_seen(node: &record_store_cluster::NodeRecord) -> DateTime<Utc> {
+pub fn last_seen(node: &record_store_cluster::NodeRecord) -> Timestamp {
     node.last_heartbeat_at.unwrap_or(node.joined_at)
 }

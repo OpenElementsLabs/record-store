@@ -12,7 +12,7 @@ use record_store_cluster::{
 };
 use record_store_consensus::ClusterWrite;
 use record_store_core::{
-    ByteRange, Checksum, DeviceId, NodeId, ObjectId, PayloadFormat, ResolvedByteRange,
+    ByteRange, Checksum, DeviceId, NodeId, ObjectId, PayloadFormat, ResolvedByteRange, Timestamp,
 };
 use record_store_storage::{DownloadStream, ReadReplicaRequest, StorageError};
 use sha2::{Digest, Sha256};
@@ -397,7 +397,7 @@ pub async fn report_damage(
         ReplicaTaskKind::Repair
     };
     tokio::spawn(async move {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let mark = ClusterWrite::cluster(ClusterCommand::SetReplicaState {
             object_id,
             node_id,

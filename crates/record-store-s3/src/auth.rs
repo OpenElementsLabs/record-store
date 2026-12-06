@@ -9,7 +9,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
 use percent_encoding::percent_decode_str;
 use record_store_audit::{
     AuditEvent, AuditResult,
@@ -34,6 +33,7 @@ use crate::sigv4::{
     reject_unsigned_amz_headers,
 };
 use crate::*;
+use record_store_core::Timestamp;
 
 pub(crate) async fn authenticate_request(
     State(state): State<S3State>,
@@ -271,7 +271,7 @@ pub(crate) async fn append_s3_audit(
     };
     let event = AuditEvent {
         event_id: record_store_core::AuditEventId::new(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         request_id: Some(request_id.0.clone()),
         principal,
         credential_id,
@@ -328,8 +328,8 @@ pub(crate) async fn verify_request(
             return Err(S3ErrorKind::AuthorizationHeaderMalformed);
         }
         let request_time = parse_amz_date(&presigned.date)?;
-        let age = Utc::now().signed_duration_since(request_time).num_seconds();
-        if age < -state.allowed_clock_skew.num_seconds() {
+        let age = Timestamp::now().duration_since(request_time).as_secs();
+        if age < -state.allowed_clock_skew.as_secs() {
             return Err(S3ErrorKind::RequestTimeTooSkewed);
         }
         if age > presigned.expires || presigned.expires > state.maximum_presign_seconds {
@@ -349,13 +349,13 @@ pub(crate) async fn verify_request(
     // Checked before the credential lookup, so a request that could be
     // carrying terms its signer never approved never reaches the secret store.
     reject_unsigned_amz_headers(&headers, &parsed.signed_headers)?;
-    if (Utc::now() - request_time).num_seconds().unsigned_abs()
-        > state.allowed_clock_skew.num_seconds() as u64
+    if (Timestamp::now() - request_time).as_secs().unsigned_abs()
+        > state.allowed_clock_skew.as_secs() as u64
         && headers.contains_key(header::AUTHORIZATION)
     {
         return Err(S3ErrorKind::RequestTimeTooSkewed);
     }
-    if parsed.scope_date != request_time.format("%Y%m%d").to_string()
+    if parsed.scope_date != request_time.format("%Y%m%d")
         || parsed.service != "s3"
         || parsed.terminal != "aws4_request"
         || parsed.region.is_empty()
@@ -576,11 +576,10 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::response::Response;
-    use chrono::{Duration, Utc};
     use record_store_auth::{
         Action, CredentialManager, IssuedServiceAccount, PolicyEffect, PolicyStatement,
     };
-    use record_store_core::OrganizationId;
+    use record_store_core::{OrganizationId, SignedDuration, Timestamp, time};
 
     #[tokio::test]
     async fn unsigned_puts_verify_signatures_and_checksums() {
@@ -607,7 +606,7 @@ mod tests {
             &unsigned,
             TEST_ACCESS_KEY,
             "wrong-secret-at-least-sixteen",
-            Utc::now(),
+            Timestamp::now(),
         );
         let response = application
             .clone()
@@ -677,7 +676,7 @@ mod tests {
             "/missing/key",
             TEST_ACCESS_KEY,
             TEST_SECRET_KEY,
-            Utc::now(),
+            Timestamp::now(),
             60,
         );
         presigned
@@ -710,7 +709,7 @@ mod tests {
     #[tokio::test]
     async fn presigned_get_put_are_bounded_to_method_and_expiration() {
         let (_directory, application, _credentials) = test_router().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let create = signed_request(
             Method::PUT,
             "/presigned-bucket",
@@ -789,7 +788,7 @@ mod tests {
             "/presigned-bucket/object.txt",
             TEST_ACCESS_KEY,
             TEST_SECRET_KEY,
-            now - Duration::seconds(120),
+            now - SignedDuration::from_secs(120),
             60,
         );
         assert_eq!(
@@ -805,7 +804,7 @@ mod tests {
     #[tokio::test]
     async fn authentication_and_parser_failures_return_s3_xml_without_reaching_storage() {
         let (_directory, application, credentials) = test_router().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let unknown = application
             .clone()
@@ -871,7 +870,7 @@ mod tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                now - Duration::hours(1),
+                now - SignedDuration::from_hours(1),
             ))
             .await
             .expect("expired timestamp response");
@@ -989,8 +988,7 @@ mod tests {
     async fn presenting_a_governance_bypass_requires_the_bypass_permission() {
         let (_directory, application, credentials) = test_router().await;
         make_locked_bucket(&application, "records").await;
-        let until =
-            (Utc::now() + Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let until = (Timestamp::now() + time::days(30)).to_rfc3339_millis();
         let version = put_returning_version(
             &application,
             "records",
@@ -1048,7 +1046,7 @@ mod tests {
                 &[("x-amz-bypass-governance-retention", "true")],
                 &issued.info.credential.key_id,
                 &secret,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("bypass without permission");
@@ -1086,7 +1084,7 @@ mod tests {
                 &[("x-amz-bypass-governance-retention", "true")],
                 &issued.info.credential.key_id,
                 &secret,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("bypass with permission");
@@ -1154,7 +1152,7 @@ mod tests {
                 headers,
                 &issued.info.credential.key_id,
                 secret,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("router responds")
@@ -1172,7 +1170,7 @@ mod tests {
     }
 
     fn retain_until(days: i64) -> String {
-        (Utc::now() + Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        (Timestamp::now() + time::days(days)).to_rfc3339_millis()
     }
 
     /// A presigned URL grants what its signer signed and nothing more. A
@@ -1188,7 +1186,7 @@ mod tests {
             "/records/statement.pdf",
             TEST_ACCESS_KEY,
             TEST_SECRET_KEY,
-            Utc::now(),
+            Timestamp::now(),
             60,
         );
         put.headers_mut().insert(
@@ -1228,7 +1226,7 @@ mod tests {
             "/records/statement.pdf",
             "unknown-access",
             TEST_SECRET_KEY,
-            Utc::now(),
+            Timestamp::now(),
             60,
         );
         unknown.headers_mut().insert(
@@ -1256,7 +1254,7 @@ mod tests {
             "/photos/public.txt",
             TEST_ACCESS_KEY,
             TEST_SECRET_KEY,
-            Utc::now(),
+            Timestamp::now(),
             60,
         );
         upload.headers_mut().insert(
@@ -1293,7 +1291,7 @@ mod tests {
                 &["x-amz-meta-foo"],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("unsigned metadata");
@@ -1334,7 +1332,7 @@ mod tests {
                     &[header],
                     TEST_ACCESS_KEY,
                     TEST_SECRET_KEY,
-                    Utc::now(),
+                    Timestamp::now(),
                 ))
                 .await
                 .expect("response");
@@ -1689,7 +1687,6 @@ mod audit_intent_tests {
 
     use async_trait::async_trait;
     use axum::http::{Method, StatusCode};
-    use chrono::Utc;
     use record_store_audit::{
         AuditError, AuditEvent, AuditPage, AuditQuery, AuditRepository, AuditResult,
         ChainVerification, RedbAuditRepository, intent::INTENT_EVENT_ID,
@@ -1699,6 +1696,7 @@ mod audit_intent_tests {
     use crate::test_support::{
         TEST_ACCESS_KEY, TEST_SECRET_KEY, signed_request, test_router_with_audit,
     };
+    use record_store_core::Timestamp;
 
     /// An audit store that can be made to fail on demand.
     ///
@@ -1789,7 +1787,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("create bucket");
@@ -1840,7 +1838,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("list buckets");
@@ -1871,7 +1869,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("create bucket");
@@ -1891,7 +1889,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("list buckets");
@@ -1927,7 +1925,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("create bucket");
@@ -1950,7 +1948,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 TEST_SECRET_KEY,
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("create bucket");
@@ -2015,7 +2013,7 @@ mod audit_intent_tests {
                 &[],
                 TEST_ACCESS_KEY,
                 "the-wrong-secret-key-entirely-here",
-                Utc::now(),
+                Timestamp::now(),
             ))
             .await
             .expect("create bucket");

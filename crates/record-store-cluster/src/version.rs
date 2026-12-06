@@ -13,7 +13,12 @@ use thiserror::Error;
 ///
 /// Incrementing this value declares a breaking wire change. Nodes only ever
 /// interoperate within one major version.
-pub const PROTOCOL_MAJOR_VERSION: u32 = 1;
+///
+/// Version 2 moved metadata consensus to openraft 0.10, whose messages differ
+/// from 0.9's and which promises no compatibility with it. A cluster upgrades
+/// across this version by stopping every member and starting them on the new
+/// release; the stored consensus state is read unchanged.
+pub const PROTOCOL_MAJOR_VERSION: u32 = 2;
 
 /// Minor version of the internal node-to-node protocol.
 ///
@@ -197,6 +202,19 @@ mod tests {
     fn identical_versions_are_compatible() {
         let local = NodeVersions::current("0.1.0");
         assert!(check_compatibility(&local, &local).is_ok());
+    }
+
+    #[test]
+    fn this_build_refuses_peers_that_still_run_openraft_0_9() {
+        let local = NodeVersions::current("test");
+        let before_the_upgrade = versions(1, PROTOCOL_MINOR_VERSION, 1, CLUSTER_FORMAT_VERSION);
+        assert!(matches!(
+            check_compatibility(&local, &before_the_upgrade),
+            Err(CompatibilityError::ProtocolMajor {
+                local: 2,
+                remote: 1
+            })
+        ));
     }
 
     #[test]

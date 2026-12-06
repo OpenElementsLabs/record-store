@@ -6,8 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-chrono.workspace = true
 hex.workspace = true
+jiff.workspace = true
 redb.workspace = true
 serde.workspace = true
 thiserror.workspace = true

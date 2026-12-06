@@ -10,13 +10,12 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Utc};
 use record_store_audit::export::{
     CheckpointCoverage, EXPORT_PAGE_SIZE, ExportFormat, ExportManifest, ExportRange,
     MANIFEST_FORMAT, MANIFEST_VERSION, export_stream,
 };
 use record_store_audit::{AuditEvent, AuditResult};
-use record_store_core::AuditEventId;
+use record_store_core::{AuditEventId, Timestamp};
 use record_store_service::RetentionReport;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -28,8 +27,8 @@ use crate::*;
 /// The range and format an export names.
 #[derive(Deserialize)]
 pub(crate) struct ExportParameters {
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
     #[serde(default = "default_format")]
     format: String,
 }
@@ -74,7 +73,7 @@ pub(crate) async fn export_manifest(
     let (range, format) = parameters.resolve(&request_id)?;
     let export_id = uuid::Uuid::new_v4().to_string();
     let exported_by = principal.audit_name().to_owned();
-    let exported_at = Utc::now();
+    let exported_at = Timestamp::now();
 
     let mut metadata = BTreeMap::new();
     metadata.insert("export_id".to_owned(), export_id.clone());

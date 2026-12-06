@@ -15,12 +15,12 @@
 //! states it rather than leaving it to be inferred.
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::{AuditError, AuditEvent, AuditQuery, AuditRepository, AuditResult};
+use record_store_core::Timestamp;
 
 /// Records fetched per page while streaming.
 ///
@@ -86,13 +86,13 @@ impl ExportFormat {
 /// do it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportRange {
-    pub from: DateTime<Utc>,
-    pub to: DateTime<Utc>,
+    pub from: Timestamp,
+    pub to: Timestamp,
 }
 
 impl ExportRange {
     /// Builds a range, refusing one that runs backwards.
-    pub fn new(from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Self, AuditError> {
+    pub fn new(from: Timestamp, to: Timestamp) -> Result<Self, AuditError> {
         if to <= from {
             return Err(AuditError::InvalidExportRange);
         }
@@ -171,7 +171,7 @@ pub struct ExportManifest {
     /// Who asked for it.
     pub exported_by: String,
     /// When the export was authorized.
-    pub exported_at: DateTime<Utc>,
+    pub exported_at: Timestamp,
     /// The range covered.
     pub range: ExportRange,
     /// The wire format.
@@ -251,7 +251,7 @@ struct ExportState {
     range: ExportRange,
     format: ExportFormat,
     page_size: usize,
-    cursor: Option<(DateTime<Utc>, crate::AuditEventId)>,
+    cursor: Option<(Timestamp, crate::AuditEventId)>,
     started: bool,
     finished: bool,
     /// Records written so far, which decides where a JSON separator goes.
@@ -333,6 +333,7 @@ pub fn export_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use record_store_core::{SignedDuration, Timestamp};
 
     #[test]
     fn csv_fields_are_quoted_per_rfc_4180() {
@@ -366,10 +367,10 @@ mod tests {
 
     #[test]
     fn a_range_that_runs_backwards_is_refused() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert!(ExportRange::new(now, now).is_err());
-        assert!(ExportRange::new(now, now - chrono::Duration::hours(1)).is_err());
-        assert!(ExportRange::new(now - chrono::Duration::hours(1), now).is_ok());
+        assert!(ExportRange::new(now, now - SignedDuration::from_hours(1)).is_err());
+        assert!(ExportRange::new(now - SignedDuration::from_hours(1), now).is_ok());
     }
 
     #[test]

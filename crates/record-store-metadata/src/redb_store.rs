@@ -7,7 +7,7 @@ use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, CorsConfiguration, DEFAULT_CACHE_BYTES,
     LifecycleRule, LifecycleRuleId, MultipartUpload, MutationEvent, ObjectId, ObjectKey,
     ObjectLockConfiguration, ObjectLockState, ObjectMetadata, ObjectVersionRecord, PartNumber,
-    StorageUsage, UploadId, UploadedPart, VersionId, VersioningState, WriteOrigin,
+    StorageUsage, Timestamp, UploadId, UploadedPart, VersionId, VersioningState, WriteOrigin,
     open_database_with_cache,
 };
 use redb::{Database, ReadableDatabase, ReadableTable};
@@ -354,7 +354,7 @@ impl MetadataRepository for RedbMetadataRepository {
     async fn delete_bucket(&self, name: &BucketName) -> Result<Bucket, MetadataError> {
         self.command(MetadataCommand::DeleteBucket {
             name: name.clone(),
-            at: chrono::Utc::now(),
+            at: Timestamp::now(),
         })
         .await?
         .into_bucket()
@@ -902,7 +902,7 @@ impl MetadataRepository for RedbMetadataRepository {
     ) -> Result<MultipartCleanupResult, MetadataError> {
         self.command(MetadataCommand::AbortMultipartUpload {
             upload_id: id,
-            at: chrono::Utc::now(),
+            at: Timestamp::now(),
         })
         .await?
         .into_multipart_cleanup()
@@ -1221,10 +1221,9 @@ impl MetadataRepository for RedbMetadataRepository {
 mod tests {
     use std::collections::BTreeMap;
 
-    use chrono::Utc;
     use record_store_core::{
-        Checksum, ETag, MultipartUploadState, ObjectKey, ObjectVersionRecord, PartNumber, UploadId,
-        VersioningState,
+        Checksum, ETag, MultipartUploadState, ObjectKey, ObjectVersionRecord, PartNumber,
+        SignedDuration, UploadId, VersioningState,
     };
     use tempfile::tempdir;
 
@@ -1319,7 +1318,7 @@ mod tests {
             content_type: None,
             custom_metadata: BTreeMap::new(),
             object_lock: None,
-            initiated_at: Utc::now(),
+            initiated_at: Timestamp::now(),
             state: MultipartUploadState::Active,
         };
         let part = UploadedPart {
@@ -1330,7 +1329,7 @@ mod tests {
             checksum: Checksum::sha256([3; 32]),
             payload_format: record_store_core::PayloadFormat::Plaintext,
             etag: ETag::from_md5([4; 16]),
-            modified_at: Utc::now(),
+            modified_at: Timestamp::now(),
         };
         {
             let repo = RedbMetadataRepository::open(&path).await.expect("repo");
@@ -1571,8 +1570,8 @@ mod tests {
             enabled: true,
             expiration: Some(ExpirationDays::new(30).expect("days")),
             noncurrent_version_expiration: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         };
         catalog.put_lifecycle_rule(&rule).await.expect("put rule");
 
@@ -1760,7 +1759,7 @@ mod tests {
         // Three uploads of one key, so a page can end in the middle of a key.
         for key in ["a", "b", "b", "b", "c", "d/1", "d/2"] {
             let mut upload = upload(bucket.id, key);
-            upload.initiated_at += chrono::Duration::microseconds(expected.len() as i64);
+            upload.initiated_at += SignedDuration::from_micros(expected.len() as i64);
             catalog
                 .create_multipart_upload(&upload)
                 .await
@@ -1976,7 +1975,7 @@ mod tests {
                 bucket.id,
                 &key,
                 first.version_id,
-                LockRelease::new(Utc::now(), 5),
+                LockRelease::new(Timestamp::now(), 5),
             )
             .await
             .expect("delete version");
@@ -2003,7 +2002,7 @@ mod tests {
                     bucket.id,
                     &key,
                     VersionId::new(),
-                    LockRelease::new(Utc::now(), 5),
+                    LockRelease::new(Timestamp::now(), 5),
                 )
                 .await
                 .expect("delete version")
@@ -2138,7 +2137,7 @@ mod tests {
                 bucket.id,
                 &key,
                 first.version_id,
-                LockRelease::new(Utc::now(), 5),
+                LockRelease::new(Timestamp::now(), 5),
             )
             .await
             .expect("delete version");
@@ -2536,7 +2535,7 @@ mod tests {
                 bucket.id,
                 &key,
                 second.version_id,
-                LockRelease::new(Utc::now(), 5),
+                LockRelease::new(Timestamp::now(), 5),
             )
             .await
             .expect("delete current");
@@ -2584,7 +2583,7 @@ mod tests {
                 bucket.id,
                 &key,
                 first.version_id,
-                LockRelease::new(Utc::now(), 5),
+                LockRelease::new(Timestamp::now(), 5),
             )
             .await
             .expect("delete version");

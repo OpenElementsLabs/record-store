@@ -1,7 +1,6 @@
 use std::fmt::Debug;
 
-use chrono::{DateTime, Utc};
-use record_store_core::{OrganizationId, ServiceAccountId};
+use record_store_core::{OrganizationId, ServiceAccountId, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -43,10 +42,10 @@ pub struct ServiceAccount {
     /// Whether authentication is currently disabled.
     pub disabled: bool,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last administrative update time.
-    #[serde(default = "Utc::now")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(default = "Timestamp::now")]
+    pub updated_at: Timestamp,
 }
 
 /// Public credential descriptor. Secret hashes remain inside a credential backend.
@@ -61,9 +60,9 @@ pub struct Credential {
     /// Whether the credential is inactive.
     pub disabled: bool,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Optional expiry time.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 /// Authorization actions with stable S3-aligned names.
@@ -136,8 +135,8 @@ pub struct Policy {
     pub name: String,
     pub description: String,
     pub statements: Vec<PolicyStatement>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Explicit inputs to an authorization decision.
@@ -151,8 +150,7 @@ pub struct AuthorizationContext<'a> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use record_store_core::ServiceAccountId;
+    use record_store_core::{ServiceAccountId, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -164,7 +162,7 @@ mod tests {
             service_account_id: ServiceAccountId::new(),
             key_id: "record_store_test_public".into(),
             disabled: false,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             expires_at: None,
         };
         let debug = format!("{credential:?}");

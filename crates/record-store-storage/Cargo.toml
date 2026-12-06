@@ -9,7 +9,6 @@ license.workspace = true
 aes-gcm.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 fs2.workspace = true

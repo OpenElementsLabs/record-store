@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
 use record_store_cluster::{
     CapacityAwarePlacement, ClusterCommand, ClusterIdentity, DeviceCapacity, DeviceHealth,
     DeviceKind, DeviceRecord, DeviceState, FailureDomain, HardwareMetadata, NodeCapacity,
@@ -20,7 +19,7 @@ use record_store_consensus::{
     ClusterStore, ClusterWrite, ConsensusSettings, MetadataConsensus, ReplicatedClusterStore,
     ReplicatedMetadataRepository,
 };
-use record_store_core::{ClusterId, PayloadFormat};
+use record_store_core::{ClusterId, PayloadFormat, Timestamp};
 use record_store_metadata::MetadataRepository;
 use record_store_protocol::system_v1::{NodeDescriptor, NodeProfile};
 use record_store_replication::{
@@ -186,7 +185,7 @@ pub async fn initialize(config: &Config) -> Result<ClusterDependencies, ClusterS
             .unwrap_or_default();
         return Err(ClusterStartupError::IdentityLost { cluster });
     }
-    let mut identity = identity_store.load_or_create(Utc::now())?;
+    let mut identity = identity_store.load_or_create(Timestamp::now())?;
     let versions = NodeVersions::current(env!("CARGO_PKG_VERSION"));
     let tls = tls_settings(config);
     tls.validate()?;
@@ -198,8 +197,8 @@ pub async fn initialize(config: &Config) -> Result<ClusterDependencies, ClusterS
     if !identity.is_bound() {
         if config.cluster.seeds.is_empty() {
             let cluster_id = ClusterId::new();
-            identity = identity_store.bind(cluster_id, 1, Utc::now())?;
-            let issued = NodeCredential::issue(identity.node_id, Utc::now());
+            identity = identity_store.bind(cluster_id, 1, Timestamp::now())?;
+            let issued = NodeCredential::issue(identity.node_id, Timestamp::now());
             credential_store.save(issued.secret.expose(), Some(&issued.record))?;
             credential = Some(LocalCredential {
                 secret: issued.secret.expose().to_owned(),
@@ -230,7 +229,8 @@ pub async fn initialize(config: &Config) -> Result<ClusterDependencies, ClusterS
             )
             .await?;
             bootstrap_peer = Some(seed_node_id);
-            identity = identity_store.bind(outcome.cluster_id, outcome.member_id, Utc::now())?;
+            identity =
+                identity_store.bind(outcome.cluster_id, outcome.member_id, Timestamp::now())?;
             credential_store.save(&outcome.node_credential, None)?;
             credential = Some(LocalCredential {
                 secret: outcome.node_credential,
@@ -574,7 +574,7 @@ async fn bootstrap_cluster(
             }),
             ClusterWrite::cluster(ClusterCommand::RegisterNode {
                 registration: Box::new(registration),
-                at: Utc::now(),
+                at: Timestamp::now(),
             }),
             ClusterWrite::cluster(ClusterCommand::PutNodeCredential {
                 credential: Box::new(credential.clone()),
@@ -583,7 +583,7 @@ async fn bootstrap_cluster(
                 node_id: identity.node_id,
                 state: NodeState::Healthy,
                 reason: Some("initial cluster member activated".to_owned()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             }),
         ]))
         .await?;
@@ -683,8 +683,8 @@ async fn update_local_membership(
                 versions: Box::new(versions.clone()),
                 storage_class: StorageClass::new(&config.cluster.storage_class)?,
                 failure_domain,
-                started_at: Utc::now(),
-                at: Utc::now(),
+                started_at: Timestamp::now(),
+                at: Timestamp::now(),
             },
         ))
         .await?;
@@ -694,7 +694,7 @@ async fn update_local_membership(
                 node_id: identity.node_id,
                 state: NodeState::Healthy,
                 reason: Some("node activated and local storage recovered".to_owned()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             }))
             .await?;
     }
@@ -722,7 +722,7 @@ fn registration(
             temporary_bytes: profile.temporary_bytes,
         },
         devices: serde_json::from_str(&profile.devices_json).unwrap_or_default(),
-        started_at: Utc::now(),
+        started_at: Timestamp::now(),
     })
 }
 
@@ -885,7 +885,7 @@ fn node_profile(
         available_bytes: capacity.available_bytes,
         replica_bytes: capacity.replica_bytes,
         temporary_bytes: capacity.temporary_bytes,
-        started_at: Utc::now().to_rfc3339(),
+        started_at: Timestamp::now().to_rfc3339(),
         s3_endpoint: config.cluster.s3_endpoint.clone().unwrap_or_default(),
         devices_json: serde_json::to_string(&devices).unwrap_or_else(|_| "[]".to_owned()),
     }
@@ -1187,8 +1187,8 @@ mod tests {
     use bytes::Bytes;
     use futures_util::{TryStreamExt, stream};
     use record_store_core::{
-        Bucket, BucketId, BucketName, BucketQuota, ObjectKey, OrganizationId, VersioningState,
-        WriteOrigin,
+        Bucket, BucketId, BucketName, BucketQuota, ObjectKey, OrganizationId, Timestamp,
+        VersioningState, WriteOrigin,
     };
     use record_store_storage::{GetObjectRequest, PutObjectRequest, upload_stream};
     use tempfile::tempdir;
@@ -1592,7 +1592,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new("recovered-bucket").expect("valid bucket name"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,
@@ -1900,7 +1900,7 @@ mod tests {
             id: BucketId::new(),
             organization_id: OrganizationId::new(),
             name: BucketName::new("replicated-bucket").expect("valid bucket name"),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             versioning: VersioningState::Disabled,
             quota: BucketQuota::default(),
             storage_class: None,

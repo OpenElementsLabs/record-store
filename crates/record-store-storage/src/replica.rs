@@ -4,7 +4,9 @@ use std::io;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use record_store_core::{ByteRange, Checksum, ObjectId, PayloadFormat, ResolvedByteRange};
+use record_store_core::{
+    ByteRange, Checksum, ObjectId, PayloadFormat, ResolvedByteRange, Timestamp,
+};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, OpenOptions},
@@ -144,7 +146,7 @@ pub struct ReplicaStat {
     /// Used by conservative garbage collection: a payload the cluster does not
     /// know about may simply belong to a commit that has not arrived yet, so age
     /// is what distinguishes a genuine orphan from an in-flight write.
-    pub modified_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified_at: Option<Timestamp>,
 }
 
 /// The result of verifying a replica's stored bytes.
@@ -435,7 +437,7 @@ impl ReplicaStore for LocalFilesystemStore {
                 modified_at: metadata
                     .modified()
                     .ok()
-                    .map(chrono::DateTime::<chrono::Utc>::from),
+                    .and_then(Timestamp::from_system_time),
             })),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(filesystem("inspect replica", source)),

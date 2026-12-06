@@ -1,8 +1,7 @@
 use std::{path::Path, sync::Arc};
 
-use chrono::{DateTime, Utc};
 use record_store_core::{
-    ClusterOperationId, JoinTokenId, NodeCredentialId, NodeId, ObjectId, ReplicaTaskId,
+    ClusterOperationId, JoinTokenId, NodeCredentialId, NodeId, ObjectId, ReplicaTaskId, Timestamp,
     open_database,
 };
 use redb::{Database, ReadableTable, WriteTransaction};
@@ -353,7 +352,7 @@ impl ClusterCatalog {
     pub async fn purgeable_tombstones(
         &self,
         retention_hours: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> CatalogResult<Vec<ObjectId>> {
         let limit = limit.clamp(1, 10_000);
@@ -556,8 +555,7 @@ impl ClusterCatalog {
 #[cfg(test)]
 mod tests {
 
-    use chrono::Utc;
-    use record_store_core::ObjectId;
+    use record_store_core::{ObjectId, Timestamp};
 
     use crate::catalog::test_support::*;
     use crate::command::ClusterCommand;
@@ -566,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn queued_tasks_are_returned_in_risk_order() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for (kind, priority) in [
             (ReplicaTaskKind::Rebalance, ReplicaTaskPriority::Low),
             (ReplicaTaskKind::Repair, ReplicaTaskPriority::Unavailable),

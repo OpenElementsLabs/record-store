@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
-use record_store_core::{NodeId, ObjectId};
+use record_store_core::{NodeId, ObjectId, Timestamp};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::{
@@ -626,7 +625,7 @@ pub(crate) fn initialize_cluster(
 pub(crate) fn register_node(
     write: &WriteTransaction,
     registration: crate::topology::NodeRegistration,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> CatalogResult<ClusterOutcome> {
     let node_id = registration.node_id;
     if let Some(mut existing) = get::<NodeRecord>(write, NODES, node_id.as_uuid().as_bytes())? {
@@ -742,7 +741,7 @@ pub(crate) fn put_placement(
 pub(crate) fn delete_placement(
     write: &WriteTransaction,
     object_id: ObjectId,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> CatalogResult<ClusterOutcome> {
     let Some(placement) =
         get::<PayloadPlacement>(write, PLACEMENTS, object_id.as_uuid().as_bytes())?
@@ -1016,8 +1015,7 @@ pub(crate) fn node_replica_count(write: &WriteTransaction, node_id: NodeId) -> C
 #[cfg(test)]
 mod tests {
 
-    use chrono::Utc;
-    use record_store_core::{Checksum, NodeId, ObjectId};
+    use record_store_core::{Checksum, NodeId, ObjectId, SignedDuration, Timestamp};
 
     use super::*;
     use crate::catalog::test_support::*;
@@ -1064,7 +1062,7 @@ mod tests {
         let outcome = catalog
             .apply(ClusterCommand::RegisterNode {
                 registration: Box::new(first.clone()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("register");
@@ -1080,7 +1078,7 @@ mod tests {
         let second = catalog
             .apply(ClusterCommand::RegisterNode {
                 registration: Box::new(first),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("re-register");
@@ -1098,7 +1096,7 @@ mod tests {
         let other = catalog
             .apply(ClusterCommand::RegisterNode {
                 registration: Box::new(registration()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("register second node");
@@ -1124,7 +1122,7 @@ mod tests {
             let outcome = catalog
                 .apply(ClusterCommand::RegisterNode {
                     registration: Box::new(registration()),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 })
                 .await
                 .expect("register");
@@ -1141,7 +1139,7 @@ mod tests {
         let first = NodeId::new();
         let second = NodeId::new();
         let object_id = ObjectId::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let placement = PayloadPlacement::new(
             object_id,
             100,
@@ -1209,7 +1207,7 @@ mod tests {
     async fn identical_task_requests_do_not_duplicate_work() {
         let (_directory, catalog) = initialized().await;
         let object_id = ObjectId::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let first = catalog
             .apply(ClusterCommand::EnqueueTask {
                 task: Box::new(ReplicaTask::queued(
@@ -1252,7 +1250,7 @@ mod tests {
     #[tokio::test]
     async fn node_lifecycle_transitions_are_durable() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
 
         for state in [
@@ -1283,7 +1281,7 @@ mod tests {
     async fn register_legacy_device(
         catalog: &ClusterCatalog,
         node_id: NodeId,
-        now: chrono::DateTime<Utc>,
+        now: Timestamp,
     ) -> record_store_core::DeviceId {
         let device = crate::DeviceRecord::legacy_directory(
             node_id,
@@ -1365,7 +1363,7 @@ mod tests {
         catalog
             .apply(ClusterCommand::PutStoragePolicy {
                 policy: Box::new(policy.clone()),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("define the policy");
@@ -1385,7 +1383,7 @@ mod tests {
         catalog
             .apply(ClusterCommand::DeleteStoragePolicy {
                 class: class.clone(),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("remove the policy");
@@ -1416,7 +1414,7 @@ mod tests {
                     strict_failure_domains: false,
                     minimum_free_space_percent: 0,
                 }),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect_err("a policy asking for zero replicas is not usable");
@@ -1425,7 +1423,7 @@ mod tests {
         let refused = catalog
             .apply(ClusterCommand::DeleteStoragePolicy {
                 class: StorageClass::default(),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect_err("the default policy underpins every unconfigured bucket");
@@ -1436,7 +1434,7 @@ mod tests {
     #[tokio::test]
     async fn a_registered_device_joins_the_cluster_map() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
 
         let before = catalog.topology().await.expect("topology").epoch;
@@ -1487,7 +1485,7 @@ mod tests {
     #[tokio::test]
     async fn registering_a_drive_does_not_remove_the_node_s_implicit_device() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
 
         // A freshly registered node stores no devices; the topology view
@@ -1544,7 +1542,7 @@ mod tests {
     async fn a_device_drain_survives_a_restart() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("cluster.redb");
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let (node_id, device_id) = {
             let catalog = ClusterCatalog::open(path.clone()).await.expect("open");
@@ -1594,7 +1592,7 @@ mod tests {
     #[tokio::test]
     async fn a_device_is_only_safe_to_remove_once_it_is_empty() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         // The replica records built by `replica_of` name the node's legacy
         // device, so registering it is what makes them land here.
@@ -1660,10 +1658,10 @@ mod tests {
     #[tokio::test]
     async fn a_heartbeat_records_liveness_and_capacity() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
 
-        let later = now + chrono::Duration::seconds(30);
+        let later = now + SignedDuration::from_secs(30);
         catalog
             .apply(ClusterCommand::Heartbeat {
                 node_id,
@@ -1682,10 +1680,7 @@ mod tests {
         let node = catalog.node(node_id).await.expect("read").expect("node");
         assert_eq!(node.last_heartbeat_at, Some(later));
         assert_eq!(node.capacity.replica_bytes, 250);
-        assert_eq!(
-            crate::catalog::silence(&node, later),
-            chrono::TimeDelta::zero()
-        );
+        assert_eq!(crate::catalog::silence(&node, later), SignedDuration::ZERO);
     }
 
     /// A heartbeat from a node the cluster does not know must not implicitly
@@ -1698,7 +1693,7 @@ mod tests {
                 node_id: NodeId::new(),
                 capacity: NodeCapacity::default(),
                 activity: crate::topology::NodeActivity::default(),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await;
         assert!(matches!(result, Err(ClusterCatalogError::NodeNotFound(_))));
@@ -1713,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn a_worker_whose_lease_was_reclaimed_cannot_report_an_outcome() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let task = queued_repair_task(node_id, now);
         catalog
@@ -1835,13 +1830,13 @@ mod tests {
     #[tokio::test]
     async fn a_task_from_before_fencing_is_not_trusted_on_its_absent_token() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let mut task = queued_repair_task(node_id, now);
         task.state = ReplicaTaskState::Running {
             node_id,
             started_at: now,
-            lease_expires_at: now + chrono::Duration::seconds(60),
+            lease_expires_at: now + SignedDuration::from_secs(60),
         };
         assert_eq!(task.fence, 0, "a pre-fencing task carries no token");
         assert!(
@@ -1850,7 +1845,7 @@ mod tests {
         );
     }
 
-    fn queued_repair_task(node_id: NodeId, now: DateTime<Utc>) -> ReplicaTask {
+    fn queued_repair_task(node_id: NodeId, now: Timestamp) -> ReplicaTask {
         ReplicaTask {
             id: ReplicaTaskId::new(),
             object_id: ObjectId::new(),
@@ -1876,7 +1871,7 @@ mod tests {
     #[tokio::test]
     async fn a_task_moves_through_its_lifecycle() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let task = ReplicaTask {
             id: ReplicaTaskId::new(),
@@ -1922,7 +1917,7 @@ mod tests {
             ReplicaTaskState::Running {
                 node_id,
                 started_at: now,
-                lease_expires_at: now + chrono::Duration::seconds(60),
+                lease_expires_at: now + SignedDuration::from_secs(60),
             }
         );
 
@@ -1960,7 +1955,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_task_records_its_attempts_and_reason() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let task = ReplicaTask {
             id: ReplicaTaskId::new(),
@@ -2047,7 +2042,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_token_is_bounded_by_its_use_count_and_revocation() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let token = join_token(now, 1);
         catalog
             .apply(ClusterCommand::IssueJoinToken {
@@ -2100,7 +2095,7 @@ mod tests {
             catalog
                 .apply(ClusterCommand::ConsumeJoinToken {
                     token_id: record_store_core::JoinTokenId::new(),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 })
                 .await,
             Err(ClusterCatalogError::JoinTokenNotFound(_))
@@ -2117,7 +2112,7 @@ mod tests {
     #[tokio::test]
     async fn a_single_use_token_cannot_be_consumed_twice_even_when_both_requests_are_valid() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = JoinToken::issue(3_600, 1, "one node".to_owned(), now);
         catalog
             .apply(ClusterCommand::IssueJoinToken {
@@ -2171,7 +2166,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_token_is_refused_on_the_committed_timestamp() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = JoinToken::issue(60, 1, "short lived".to_owned(), now);
         catalog
             .apply(ClusterCommand::IssueJoinToken {
@@ -2180,7 +2175,7 @@ mod tests {
             .await
             .expect("issue");
 
-        let after_expiry = now + chrono::Duration::seconds(120);
+        let after_expiry = now + SignedDuration::from_secs(120);
         assert!(matches!(
             catalog
                 .apply(ClusterCommand::ConsumeJoinToken {
@@ -2197,7 +2192,7 @@ mod tests {
     #[tokio::test]
     async fn a_revoked_token_is_refused_by_the_state_machine() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let issued = JoinToken::issue(3_600, 1, "revoked".to_owned(), now);
         catalog
             .apply(ClusterCommand::IssueJoinToken {
@@ -2229,7 +2224,7 @@ mod tests {
     #[tokio::test]
     async fn a_cluster_operation_reports_progress_until_it_finishes() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let record = operation(crate::tasks::ClusterOperationKind::Drain, node_id, now);
 
@@ -2270,7 +2265,7 @@ mod tests {
     #[tokio::test]
     async fn a_node_credential_is_stored_and_addressable_two_ways() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let credential = crate::credentials::NodeCredential {
             id: record_store_core::NodeCredentialId::new(),
@@ -2313,7 +2308,7 @@ mod tests {
         catalog
             .apply(ClusterCommand::UpdateConfig {
                 config: Box::new(config),
-                at: Utc::now(),
+                at: Timestamp::now(),
             })
             .await
             .expect("update config");
@@ -2334,7 +2329,7 @@ mod tests {
         catalog.check_ready().await.expect("ready");
     }
 
-    fn replica_of(node_id: NodeId, state: ReplicaState, now: chrono::DateTime<Utc>) -> Replica {
+    fn replica_of(node_id: NodeId, state: ReplicaState, now: Timestamp) -> Replica {
         Replica {
             node_id,
             device_id: crate::DeviceRecord::legacy_id(node_id),
@@ -2351,7 +2346,7 @@ mod tests {
     fn placement_of(
         object_id: ObjectId,
         replicas: Vec<Replica>,
-        now: chrono::DateTime<Utc>,
+        now: Timestamp,
     ) -> PayloadPlacement {
         PayloadPlacement {
             object_id,
@@ -2371,7 +2366,7 @@ mod tests {
     #[tokio::test]
     async fn placement_is_committed_and_readable() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let object_id = ObjectId::new();
 
@@ -2401,7 +2396,7 @@ mod tests {
     #[tokio::test]
     async fn a_replica_record_is_replaced_rather_than_duplicated() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let object_id = ObjectId::new();
         catalog
@@ -2439,7 +2434,7 @@ mod tests {
     #[tokio::test]
     async fn a_verification_result_updates_the_replica_state() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let object_id = ObjectId::new();
         catalog
@@ -2479,7 +2474,7 @@ mod tests {
     #[tokio::test]
     async fn removing_a_replica_releases_the_nodes_accounting() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let object_id = ObjectId::new();
         catalog
@@ -2510,7 +2505,7 @@ mod tests {
     #[tokio::test]
     async fn the_desired_replica_count_can_be_changed() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let object_id = ObjectId::new();
         catalog
             .apply(ClusterCommand::PutPlacement {
@@ -2544,7 +2539,7 @@ mod tests {
     #[tokio::test]
     async fn a_tombstone_survives_until_every_holder_acknowledges_it() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let object_id = ObjectId::new();
         catalog
@@ -2591,7 +2586,7 @@ mod tests {
     #[tokio::test]
     async fn replica_commands_against_an_unknown_placement_are_refused() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let node_id = register(&catalog, now).await;
         let object_id = ObjectId::new();
 
@@ -2622,7 +2617,7 @@ mod tests {
     #[tokio::test]
     async fn placements_are_listed_in_pages() {
         let (_directory, catalog) = initialized().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for _ in 0..3 {
             catalog
                 .apply(ClusterCommand::PutPlacement {

@@ -8,9 +8,9 @@
 //! its author intended.
 
 use openraft::StorageError;
-use openraft::testing::{StoreBuilder, Suite};
+use openraft::testing::log::{StoreBuilder, Suite};
 use record_store_consensus::{
-    MemberId, RecordStoreTypeConfig, RedbLogStore, ReplicatedState, StateMachineStore,
+    RecordStoreTypeConfig, RedbLogStore, ReplicatedState, StateMachineStore,
 };
 use tempfile::TempDir;
 
@@ -22,7 +22,8 @@ impl StoreBuilder<RecordStoreTypeConfig, RedbLogStore, StateMachineStore, TempDi
 {
     async fn build(
         &self,
-    ) -> Result<(TempDir, RedbLogStore, StateMachineStore), StorageError<MemberId>> {
+    ) -> Result<(TempDir, RedbLogStore, StateMachineStore), StorageError<RecordStoreTypeConfig>>
+    {
         let directory = tempfile::tempdir().expect("temporary directory");
         let log = RedbLogStore::open(directory.path().join("raft.redb"))
             .await
@@ -37,7 +38,9 @@ impl StoreBuilder<RecordStoreTypeConfig, RedbLogStore, StateMachineStore, TempDi
     }
 }
 
-#[test]
-fn the_durable_log_and_state_machine_satisfy_the_consensus_storage_contract() {
-    Suite::test_all(RecordStoreBuilder).expect("storage conformance");
+#[tokio::test(flavor = "multi_thread")]
+async fn the_durable_log_and_state_machine_satisfy_the_consensus_storage_contract() {
+    Suite::test_all(RecordStoreBuilder)
+        .await
+        .expect("storage conformance");
 }

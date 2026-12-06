@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -15,7 +14,7 @@ pub struct Bucket {
     /// User-facing bucket name.
     pub name: BucketName,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Current object-versioning behavior.
     #[serde(default)]
     pub versioning: VersioningState,
@@ -85,9 +84,9 @@ pub struct ObjectMetadata {
     /// Caller-supplied metadata with deterministic serialization order.
     pub custom_metadata: BTreeMap<String, String>,
     /// Logical creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last modification time.
-    pub modified_at: DateTime<Utc>,
+    pub modified_at: Timestamp,
 }
 
 /// Versioned physical representation used for an immutable payload.
@@ -109,7 +108,7 @@ pub struct ObjectVersion {
     /// Physical payload identifier.
     pub object_id: ObjectId,
     /// Time at which the version was committed.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// A logical delete marker in a version-enabled bucket.
@@ -122,7 +121,7 @@ pub struct DeleteMarker {
     /// Deleted logical key.
     pub key: ObjectKey,
     /// Time the marker became current.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// One immutable entry in a key's version history.
@@ -166,7 +165,7 @@ impl ObjectVersionRecord {
 
     /// Returns the creation timestamp used for deterministic ordering.
     #[must_use]
-    pub const fn created_at(&self) -> DateTime<Utc> {
+    pub const fn created_at(&self) -> Timestamp {
         match self {
             Self::Object { metadata, .. } => metadata.created_at,
             Self::DeleteMarker { marker, .. } => marker.created_at,
@@ -218,7 +217,7 @@ pub struct MultipartUpload {
     #[serde(default)]
     pub object_lock: Option<ObjectLockState>,
     /// Creation timestamp.
-    pub initiated_at: DateTime<Utc>,
+    pub initiated_at: Timestamp,
     /// Crash-recovery state.
     pub state: MultipartUploadState,
 }
@@ -242,7 +241,7 @@ pub struct UploadedPart {
     /// S3-compatible part ETag.
     pub etag: ETag,
     /// Last successful upload time.
-    pub modified_at: DateTime<Utc>,
+    pub modified_at: Timestamp,
 }
 
 /// A caller completion entry, validated against durable parts.
