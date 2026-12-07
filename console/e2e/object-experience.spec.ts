@@ -538,7 +538,9 @@ test.describe('capability delivery', () => {
     // Without a genuine 206 and a Content-Range, a media element cannot seek.
     expect(partial.status()).toBe(206);
     expect(partial.headers()['content-range']).toBe(`bytes 1024-2047/${complete.length}`);
-    expect(partial.headers()['content-length']).toBe('1024');
+    // Content-Length is not asserted: since the fix for GHSA-pc58-hwjq-p385,
+    // Next.js sends a streamed route handler response chunked rather than with
+    // the upstream's framing headers. The length is checked on the body instead.
     const slice = await partial.body();
     expect(slice.length).toBe(1024);
     expect(slice.equals(complete.subarray(1024, 2048))).toBe(true);
