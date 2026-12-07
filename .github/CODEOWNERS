@@ -1,0 +1,7 @@
+# Code owners for Record Store.
+#
+# Maintainers own every path, so they are asked to review every pull request.
+# The "Maintainer approval required" ruleset on main makes their approval
+# mandatory: an approval from anyone else alone does not let a pull request merge.
+
+*       @OpenElementsLabs/record-store-maintainers
