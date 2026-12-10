@@ -38,6 +38,9 @@ publishes, so keep it factual and written for the people upgrading.
 - `chrono` is no longer used, which closes RUSTSEC-2026-0543 (`chrono` is
   unmaintained). It came both from Record Store's own crates and through
   openraft 0.9.
+- `serde_json` moves to 1.0.157, which closes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and `serde` moves to 1.0.230, off
+  the yanked 1.0.229.
 - `url` moves from 2.5.8 to 2.5.9 (with `form_urlencoded` 1.2.3), closing
   RUSTSEC-2026-0592, and `quinn-udp` from 0.5.15 to 0.5.16, closing
   RUSTSEC-2026-0538. `pin-project-lite` moves from the yanked 0.2.17 to 0.2.19.
