@@ -57,7 +57,6 @@ Read-only. `GET` requests only, to a fixed list of routes:
 | Trails | `/api/v1/audit/events`, `/api/v1/audit/chain`, `/api/v1/audit/export`, `/api/v1/audit/export/manifest`, `/api/v1/events` |
 | Retention | `/api/v1/reports/retention`, `/api/v1/buckets/{bucket}/object-lock`, `/api/v1/buckets/{bucket}/object-lock/{key}` |
 | Storage | `/api/v1/storage/status`, `/api/v1/storage/usage`, `/api/v1/storage/inspect`, `/api/v1/buckets` |
-| Cluster | `/api/v1/cluster`, `/api/v1/cluster/health`, `/api/v1/nodes`, `/api/v1/nodes/{id}`, `/api/v1/nodes/{id}/devices`, `/api/v1/nodes/{node}/devices/{device}`, `/api/v1/repair/status`, `/api/v1/rebalance/status` |
 | Webhooks | `/api/v1/webhooks`, `/api/v1/webhook-deliveries` |
 | Capabilities | `/api/v1/sharing/settings`, and share and embed **metadata**: `/api/v1/shares/{id}`, `/api/v1/embeds/{id}`, `/api/v1/buckets/{bucket}/object-shares/{key}`, `/api/v1/buckets/{bucket}/object-embeds/{key}` |
 
