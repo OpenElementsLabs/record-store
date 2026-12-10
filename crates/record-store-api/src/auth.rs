@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Extension, Request},
-    http::header,
+    http::{Method, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use record_store_auth::CredentialManager;
@@ -221,60 +221,79 @@ pub(crate) struct ManagementPrincipal {
     role: ManagementRole,
 }
 
+/// Every route an auditor may call, as registered in [`crate::router`]. All of
+/// them are `GET`; an auditor changes nothing.
+///
+/// Compared with the route template axum matched, never with the request path.
+/// A path carries bucket and object names, and those are chosen by whoever
+/// stored the data: an object called `object-lock-report.pdf` must not be able
+/// to make its content route look like an object-lock route.
+const AUDITOR_ROUTES: &[&str] = &[
+    "/api/v1/auth/session",
+    "/api/v1/system/info",
+    // Reading the trail, checking it has not been edited, exporting it, and
+    // reading what is retained are the questions an auditor exists to ask.
+    "/api/v1/audit/events",
+    "/api/v1/audit/chain",
+    "/api/v1/audit/export",
+    "/api/v1/audit/export/manifest",
+    "/api/v1/reports/retention",
+    "/api/v1/events",
+    "/api/v1/storage/status",
+    "/api/v1/storage/usage",
+    "/api/v1/storage/inspect",
+    "/api/v1/buckets",
+    // Which records are retained, and until when: a lock's settings, never the
+    // object it protects.
+    "/api/v1/buckets/{bucket}/object-lock",
+    "/api/v1/buckets/{bucket}/object-lock/{*key}",
+    "/api/v1/webhooks",
+    "/api/v1/webhook-deliveries",
+    "/api/v1/cluster",
+    "/api/v1/cluster/health",
+    "/api/v1/nodes",
+    "/api/v1/nodes/{id}",
+    "/api/v1/nodes/{id}/devices",
+    "/api/v1/nodes/{node}/devices/{device}",
+    "/api/v1/repair/status",
+    "/api/v1/rebalance/status",
+    // An auditor may see that a capability exists and what it grants, but
+    // never its URL: the URL is the capability, and reading one would be an
+    // escalation dressed as a report. The `/url` routes are absent on purpose.
+    "/api/v1/sharing/settings",
+    "/api/v1/shares/{id}",
+    "/api/v1/embeds/{id}",
+    "/api/v1/buckets/{bucket}/object-shares/{*key}",
+    "/api/v1/buckets/{bucket}/object-embeds/{*key}",
+];
+
 impl ManagementPrincipal {
-    pub(crate) fn permits(self, request: &Request) -> bool {
-        let path = request.uri().path();
-        match self.role {
-            ManagementRole::SystemAdministrator => true,
-            ManagementRole::StorageAdministrator => {
-                let cluster_mutation = request.method() != axum::http::Method::GET
-                    && (path.starts_with("/api/v1/cluster")
-                        || path.starts_with("/api/v1/nodes")
-                        || path.starts_with("/api/v1/rebalance")
-                        || path.starts_with("/api/v1/repair"));
+    /// Whether this role may call `route` with `method`.
+    ///
+    /// `route` is the template of the route axum matched, such as
+    /// `/api/v1/buckets/{bucket}/object-content/{*key}`. It is static text from
+    /// the router, so no bucket or object name can take part in the decision.
+    /// `None`, a request no route matched, is refused to every role but the
+    /// system administrator.
+    pub(crate) fn permits(self, method: &Method, route: Option<&str>) -> bool {
+        match (self.role, route) {
+            (ManagementRole::SystemAdministrator, _) => true,
+            (_, None) => false,
+            (ManagementRole::StorageAdministrator, Some(route)) => {
+                let cluster_mutation = method != Method::GET
+                    && (route.starts_with("/api/v1/cluster")
+                        || route.starts_with("/api/v1/nodes")
+                        || route.starts_with("/api/v1/rebalance")
+                        || route.starts_with("/api/v1/repair"));
                 !cluster_mutation
-                    && !path.starts_with("/api/v1/service-accounts")
-                    && !path.starts_with("/api/v1/policies")
-                    && !path.starts_with("/api/v1/audit")
-                    && !path.starts_with("/api/v1/webhooks")
-                    && !path.starts_with("/api/v1/webhook-deliveries")
+                    && !route.starts_with("/api/v1/service-accounts")
+                    && !route.starts_with("/api/v1/policies")
+                    && !route.starts_with("/api/v1/audit")
+                    && !route.starts_with("/api/v1/webhooks")
+                    && !route.starts_with("/api/v1/webhook-deliveries")
             }
-            ManagementRole::Auditor => {
-                // An auditor may see that a capability exists and what it
-                // grants, but never its URL: the URL is the capability, and
-                // reading one would be an escalation dressed as a report.
-                let capability_metadata = (path.starts_with("/api/v1/shares")
-                    || path.starts_with("/api/v1/embeds")
-                    || path.contains("/object-shares/")
-                    || path.contains("/object-embeds/"))
-                    && !path.ends_with("/url");
-                request.method() == axum::http::Method::GET
-                    && (capability_metadata
-                        || path == "/api/v1/sharing/settings"
-                        || path == "/api/v1/auth/session"
-                        || path == "/api/v1/system/info"
-                        || path == "/api/v1/events"
-                        || path == "/api/v1/audit/events"
-                        // Exporting the trail and reading what is retained are
-                        // the questions an auditor exists to ask.
-                        || path.starts_with("/api/v1/audit/export")
-                        // Checking the trail has not been edited is the
-                        // auditor's question above all others.
-                        || path == "/api/v1/audit/chain"
-                        || path == "/api/v1/reports/retention"
-                        || path == "/api/v1/storage/status"
-                        || path == "/api/v1/storage/usage"
-                        || path == "/api/v1/storage/inspect"
-                        || path == "/api/v1/buckets"
-                        // Which records are retained, and until when, is
-                        // exactly the question an auditor is there to answer.
-                        || path.contains("/object-lock")
-                        || path == "/api/v1/webhooks"
-                        || path == "/api/v1/webhook-deliveries"
-                        || path.starts_with("/api/v1/cluster")
-                        || path.starts_with("/api/v1/nodes")
-                        || path.starts_with("/api/v1/repair")
-                        || path.starts_with("/api/v1/rebalance"))
+            (ManagementRole::Auditor, Some(route)) => {
+                method == Method::GET && AUDITOR_ROUTES.contains(&route)
             }
         }
     }
@@ -308,7 +327,8 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        AUDITOR_TOKEN, STORAGE_TOKEN, SYSTEM_TOKEN, api, call, expect_status, signed,
+        AUDITOR_TOKEN, STORAGE_TOKEN, SYSTEM_TOKEN, admin, api, call, expect_status, json_body,
+        make_bucket, put_object, put_typed_object, signed,
     };
 
     /// The three roles exist to separate who may change credentials from who may
@@ -451,5 +471,166 @@ mod tests {
             StatusCode::UNAUTHORIZED,
         )
         .await;
+    }
+
+    /// Bytes no auditor response may ever contain.
+    const CONTENT: &[u8] = b"confidential-object-content";
+
+    /// Sends `GET path` as the auditor and returns the status and decoded body.
+    async fn as_auditor(api: &axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
+        let response = call(api, signed("GET", path, AUDITOR_TOKEN, None)).await;
+        let status = response.status();
+        (status, json_body(response).await)
+    }
+
+    /// Asserts the role check refused `path` to the auditor, and that nothing of
+    /// the object or a capability URL came back with the refusal.
+    async fn refused_to_auditor(api: &axum::Router, path: &str) {
+        let (status, body) = as_auditor(api, path).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        // `FORBIDDEN` is the role check's code; a handler's own refusal carries
+        // a different one, so this proves the request never reached a handler.
+        assert_eq!(body["error"]["code"], "FORBIDDEN", "{path}: {body}");
+        let rendered = body.to_string();
+        assert!(
+            !rendered.contains("confidential") && !rendered.contains("https://share.example/"),
+            "{path} leaked content or a capability: {rendered}"
+        );
+    }
+
+    /// Every entry in the auditor's table must be a real `GET` route that the
+    /// auditor actually reaches. A misspelt template compiles; it would either
+    /// silently take a permission away or name a route that does not exist.
+    #[tokio::test]
+    async fn every_auditor_route_is_a_registered_get_route_it_reaches() {
+        let (_directory, api) = api().await;
+        make_bucket(&api, "reports").await;
+        put_object(&api, "reports", "plain.pdf", CONTENT).await;
+        for template in AUDITOR_ROUTES {
+            let path = template
+                .replace("{bucket}", "reports")
+                .replace("{*key}", "plain.pdf")
+                .replace("{id}", "unknown")
+                .replace("{node}", "unknown")
+                .replace("{device}", "unknown");
+            let (status, body) = as_auditor(&api, &path).await;
+            assert_ne!(status, StatusCode::METHOD_NOT_ALLOWED, "{template}: {body}");
+            assert_ne!(
+                body["error"]["code"], "ROUTE_NOT_FOUND",
+                "{template}: {body}"
+            );
+            assert_ne!(body["error"]["code"], "FORBIDDEN", "{template}: {body}");
+        }
+    }
+
+    /// GHSA-r7pg-9xw7-3663. Bucket and object names are chosen by whoever
+    /// stores the data. When the role check read the request path, an auditor
+    /// could download any object whose bucket or key contained `/object-lock`,
+    /// `/object-shares/` or `/object-embeds/`.
+    #[tokio::test]
+    async fn no_bucket_or_object_name_gives_an_auditor_content_or_a_capability() {
+        let (_directory, api) = api().await;
+        let objects = [
+            ("reports", "plain.pdf"),
+            ("reports", "object-lock-report.pdf"),
+            ("reports", "archive/object-lock/report.pdf"),
+            ("reports", "archive/object-shares/report.pdf"),
+            ("reports", "archive/object-embeds/report.pdf"),
+            ("object-lock-archive", "plain.pdf"),
+            ("object-shares", "plain.pdf"),
+            ("object-embeds", "plain.pdf"),
+        ];
+        for bucket in [
+            "reports",
+            "object-lock-archive",
+            "object-shares",
+            "object-embeds",
+        ] {
+            make_bucket(&api, bucket).await;
+        }
+        for (bucket, key) in objects {
+            // An image, because only a type that is safe inline can be embedded.
+            put_typed_object(&api, bucket, key, CONTENT, "image/png").await;
+            let share = expect_status(
+                &api,
+                admin(
+                    "POST",
+                    &format!("/api/v1/buckets/{bucket}/object-shares/{key}"),
+                    Some(json!({"label": "Review"})),
+                ),
+                StatusCode::CREATED,
+            )
+            .await;
+            let embed = expect_status(
+                &api,
+                admin(
+                    "POST",
+                    &format!("/api/v1/buckets/{bucket}/object-embeds/{key}"),
+                    Some(json!({"label": "Page", "allowed_origins": ["https://example.com"]})),
+                ),
+                StatusCode::CREATED,
+            )
+            .await;
+
+            for path in [
+                format!("/api/v1/buckets/{bucket}/object-content/{key}"),
+                format!("/api/v1/buckets/{bucket}/object-preview/{key}"),
+                format!("/api/v1/buckets/{bucket}/object/{key}"),
+                format!("/api/v1/buckets/{bucket}/objects"),
+                format!("/api/v1/buckets/{bucket}/object-versions"),
+                format!("/api/v1/buckets/{bucket}/proof/{key}"),
+                format!(
+                    "/api/v1/shares/{}/url",
+                    share["share"]["id"].as_str().expect("id")
+                ),
+                format!(
+                    "/api/v1/embeds/{}/url",
+                    embed["embed"]["id"].as_str().expect("id")
+                ),
+            ] {
+                refused_to_auditor(&api, &path).await;
+            }
+        }
+    }
+
+    /// The fix must not cost an auditor what it is there to read: the trail, the
+    /// retention report, and that a capability exists and what it grants.
+    ///
+    /// The object-lock routes are not here: on a bucket without Object Lock they
+    /// answer with an error of their own, which says nothing about the role.
+    /// `every_auditor_route_is_a_registered_get_route_it_reaches` shows the
+    /// auditor gets past the role check on them.
+    #[tokio::test]
+    async fn an_auditor_still_reads_the_trail_retention_and_capability_metadata() {
+        let (_directory, api) = api().await;
+        make_bucket(&api, "reports").await;
+        let key = "archive/object-shares/report.pdf";
+        put_object(&api, "reports", key, CONTENT).await;
+        let share = expect_status(
+            &api,
+            admin(
+                "POST",
+                &format!("/api/v1/buckets/reports/object-shares/{key}"),
+                Some(json!({"label": "Review"})),
+            ),
+            StatusCode::CREATED,
+        )
+        .await;
+        let share_id = share["share"]["id"].as_str().expect("id");
+
+        for path in [
+            "/api/v1/reports/retention".to_owned(),
+            "/api/v1/audit/export?from=2000-01-01T00:00:00Z&to=2100-01-01T00:00:00Z".to_owned(),
+            format!("/api/v1/buckets/reports/object-shares/{key}"),
+            format!("/api/v1/shares/{share_id}"),
+        ] {
+            let (status, body) = as_auditor(&api, &path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            let rendered = body.to_string();
+            assert!(
+                !rendered.contains("confidential") && !rendered.contains("https://share.example/"),
+                "{path} leaked content or a capability: {rendered}"
+            );
+        }
     }
 }

@@ -44,7 +44,7 @@ use crate::handlers::webhooks::{
 use crate::metrics::{metrics, system_metrics};
 use axum::{
     Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Request, State},
     http::{HeaderValue, header::HeaderName},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -746,7 +746,14 @@ async fn require_management(
     let Some(principal) = state.management_auth.authenticate(&request) else {
         return ApiError::unauthorized(request_id).into_response();
     };
-    if !principal.permits(&request) {
+    // The route template, not the request path: the path contains bucket and
+    // object names, and those must never decide what a role may do. This
+    // middleware is a route layer, so axum has already chosen the route.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    if !principal.permits(request.method(), route) {
         return ApiError::forbidden(request_id).into_response();
     }
     // Authorization has passed and the handler is about to be able to change

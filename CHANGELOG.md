@@ -35,6 +35,15 @@ publishes, so keep it factual and written for the people upgrading.
 
 ### Security
 
+- **An auditor token can no longer read objects through their names**
+  ([GHSA-r7pg-9xw7-3663](https://github.com/OpenElementsLabs/record-store/security/advisories/GHSA-r7pg-9xw7-3663)).
+  The management API decided what a role may do by matching text in the request
+  path, which includes bucket and object names. Some names, such as a bucket
+  called `object-lock-archive` or an object called `object-lock-report.pdf`, let
+  an auditor download object content, list the bucket and read its versions.
+  Roles are now checked against the route a request matched. Every route an
+  auditor was meant to reach still works, and the storage administrator's checks
+  are unchanged.
 - `chrono` is no longer used, which closes RUSTSEC-2026-0543 (`chrono` is
   unmaintained). It came both from Record Store's own crates and through
   openraft 0.9.
