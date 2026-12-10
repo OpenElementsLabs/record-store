@@ -5,6 +5,10 @@ pub mod backup;
 /// The commit this binary was built from, or `unknown` (see `build.rs`).
 pub const BUILD_COMMIT: &str = env!("RECORD_STORE_BUILD_COMMIT");
 
+/// The compiler this binary was built with, as `rustc --version` reports it
+/// without the leading `rustc `, or `unknown` (see `build.rs`).
+pub const BUILD_RUSTC: &str = env!("RECORD_STORE_BUILD_RUSTC");
+
 mod cluster;
 pub mod discovery;
 pub mod preflight;
@@ -576,6 +580,7 @@ where
         mode = %config.server.mode,
         version = env!("CARGO_PKG_VERSION"),
         commit = BUILD_COMMIT,
+        rustc = BUILD_RUSTC,
         "Record Store starting"
     );
     info!(address = %config.server.s3_bind, "S3 API listening");

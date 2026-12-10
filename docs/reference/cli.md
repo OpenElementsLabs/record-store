@@ -53,11 +53,12 @@ record-store version
 ```text
 record-store 0.3.0
 commit 3f1c9a…
+rustc 1.97.1 (8bab26f4f 2026-07-14)
 ```
 
-Names the release and the commit the binary was built from (`unknown` for a build
-that was given neither a checkout nor `RECORD_STORE_BUILD_COMMIT`). `--json version`
-prints both as an object. `record-store --version` prints the first line only, for
+Names the release, the commit the binary was built from (`unknown` for a build
+that was given neither a checkout nor `RECORD_STORE_BUILD_COMMIT`) and the Rust
+compiler that built it. `--json version` prints all three as an object. `record-store --version` prints the first line only, for
 scripts that compare it with a release.
 
 ## `server`

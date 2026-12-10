@@ -8,6 +8,9 @@
 //! release builds pass it, because their build context has no `.git`. A build
 //! from a checkout reads `HEAD`. Anything else reports `unknown` rather than a
 //! guess.
+//!
+//! It also embeds the compiler, as `RECORD_STORE_BUILD_RUSTC`: the version a
+//! Dockerfile or workflow names is a claim, and this is what actually ran.
 
 use std::path::Path;
 use std::process::Command;
@@ -20,6 +23,27 @@ fn main() {
         .or_else(checkout_head)
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=RECORD_STORE_BUILD_COMMIT={commit}");
+
+    // A different compiler rebuilds the whole crate, this script included, so
+    // the value cannot go stale.
+    let rustc = compiler_version().unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=RECORD_STORE_BUILD_RUSTC={rustc}");
+}
+
+/// The version of the compiler Cargo is building with, as `rustc --version`
+/// reports it without the leading `rustc `, for example
+/// `1.97.1 (8bab26f4f 2026-07-14)`.
+fn compiler_version() -> Option<String> {
+    let rustc = std::env::var_os("RUSTC")?;
+    let output = Command::new(rustc).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let version = text.trim().strip_prefix("rustc ")?;
+    version
+        .starts_with(|character: char| character.is_ascii_digit())
+        .then(|| version.to_owned())
 }
 
 fn checkout_head() -> Option<String> {

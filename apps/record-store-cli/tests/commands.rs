@@ -510,6 +510,36 @@ async fn the_version_command_needs_no_server_at_all() {
     assert!(!output.stdout.is_empty());
 }
 
+/// A release artifact has to say which compiler built it, not just which
+/// commit: the version a Dockerfile names is not necessarily the one that ran.
+#[tokio::test]
+async fn the_version_command_names_the_compiler_that_built_it() {
+    let text = tokio::process::Command::new(env!("CARGO_BIN_EXE_record-store"))
+        .arg("version")
+        .output()
+        .await
+        .expect("run the CLI");
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).expect("utf-8");
+    let rustc = text
+        .lines()
+        .find_map(|line| line.strip_prefix("rustc "))
+        .unwrap_or_else(|| panic!("no rustc line in {text:?}"));
+    assert!(
+        rustc.starts_with(|character: char| character.is_ascii_digit()),
+        "{rustc}"
+    );
+
+    let json = tokio::process::Command::new(env!("CARGO_BIN_EXE_record-store"))
+        .args(["--json", "version"])
+        .output()
+        .await
+        .expect("run the CLI");
+    assert!(json.status.success());
+    let reported: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+    assert_eq!(reported["rustc"], rustc);
+}
+
 const ACCOUNT: &str = "0195f0c8-0000-7000-8000-000000000010";
 const CREDENTIAL: &str = "0195f0c8-0000-7000-8000-000000000011";
 const POLICY: &str = "0195f0c8-0000-7000-8000-000000000012";

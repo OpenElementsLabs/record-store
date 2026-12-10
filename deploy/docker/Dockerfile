@@ -1,10 +1,13 @@
 # The toolchain rust-toolchain.toml pins, so the image digest pins the compiler
-# and the build needs no toolchain download. Bump the two together.
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+# and the build needs no toolchain download. Bump the two together, with the CI
+# pins: ART-TOOLCHAIN (tests/gates/toolchain_versions.py) fails when they differ.
+FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
 WORKDIR /src
 
 # The build context has no .git, so the commit is passed in; the binaries
 # report it (record-store version, /api/v1/system/info, backup manifests).
+# They also report the rustc that built them (record-store version and the
+# startup log line).
 ARG RECORD_STORE_BUILD_COMMIT=unknown
 COPY . .
 RUN cargo build --locked --release --bin record-store-server --bin record-store
