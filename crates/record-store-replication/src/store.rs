@@ -31,6 +31,7 @@ use record_store_storage::{
     StorageRepairRequest, StorageRepairResult, StorageStatus, UploadStream, VerifyObjectRequest,
     upload_stream,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{
@@ -949,10 +950,17 @@ impl ObjectStore for DistributedObjectStore {
         })
     }
 
-    async fn cleanup_pending(&self, limit: usize) -> Result<usize, StorageError> {
+    async fn cleanup_pending(
+        &self,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<usize, StorageError> {
         let pending = self.context.metadata.pending_cleanup(limit).await?;
         let mut completed = 0;
         for object_id in pending {
+            if cancellation.is_cancelled() {
+                break;
+            }
             self.retire_payload(object_id).await;
             if let Err(error) = self.context.metadata.complete_cleanup(object_id).await {
                 warn!(%object_id, %error, "could not clear a payload cleanup record");

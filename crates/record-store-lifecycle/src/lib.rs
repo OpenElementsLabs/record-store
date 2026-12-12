@@ -60,7 +60,8 @@ pub trait LifecycleGate: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Progress {
     Completed,
-    /// The gate closed before an expiry; the cursor was left where it was.
+    /// The gate closed, or shutdown began, before an expiry; the cursor was
+    /// left where it was.
     Stopped,
 }
 
@@ -74,6 +75,8 @@ pub struct LifecycleWorker {
     interval: Duration,
     batch_size: usize,
     gate: Option<Arc<dyn LifecycleGate>>,
+    /// Cancelled at shutdown; checked wherever the gate is.
+    stop: CancellationToken,
 }
 
 impl LifecycleWorker {
@@ -112,6 +115,7 @@ impl LifecycleWorker {
             interval,
             batch_size,
             gate: None,
+            stop: CancellationToken::new(),
         })
     }
 
@@ -129,7 +133,7 @@ impl LifecycleWorker {
             total.skipped = total.skipped.saturating_add(result.skipped);
             total.failures = total.failures.saturating_add(result.failures);
             if progress == Progress::Stopped {
-                info!("lifecycle scan stopped: the activation gate closed");
+                info!("lifecycle scan stopped before its next expiry");
                 break;
             }
         }
@@ -155,6 +159,9 @@ impl LifecycleWorker {
     }
 
     async fn permitted(&self) -> bool {
+        if self.stop.is_cancelled() {
+            return false;
+        }
         match &self.gate {
             Some(gate) => gate.active().await,
             None => true,
@@ -162,7 +169,8 @@ impl LifecycleWorker {
     }
 
     /// Runs until cancellation; individual scan failures remain visible and retry later.
-    pub async fn run(self, cancellation: CancellationToken) -> Result<(), LifecycleError> {
+    pub async fn run(mut self, cancellation: CancellationToken) -> Result<(), LifecycleError> {
+        self.stop = cancellation.clone();
         let mut interval = tokio::time::interval(self.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         info!("lifecycle worker started");
@@ -1231,5 +1239,63 @@ mod tests {
                 "{key} expired once"
             );
         }
+    }
+
+    /// Requests shutdown from inside the scan: its first check starts the
+    /// scan, and its second, just before the first expiry, cancels.
+    struct ShutdownAtFirstExpiry {
+        checks: std::sync::atomic::AtomicUsize,
+        shutdown: CancellationToken,
+    }
+
+    #[async_trait]
+    impl LifecycleGate for ShutdownAtFirstExpiry {
+        async fn active(&self) -> bool {
+            if self
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                self.shutdown.cancel();
+            }
+            true
+        }
+    }
+
+    /// Shutdown must not wait for a whole scan. The expiry under way when it is
+    /// requested finishes, no other starts, and a restart resumes the scan.
+    #[tokio::test]
+    async fn shutdown_stops_a_scan_before_its_next_expiry() {
+        let members = Members::with_expired(&["a.txt", "b.txt", "c.txt"]).await;
+        let shutdown = CancellationToken::new();
+        let gate = Arc::new(ShutdownAtFirstExpiry {
+            checks: std::sync::atomic::AtomicUsize::new(0),
+            shutdown: shutdown.clone(),
+        });
+        let worker = members.worker("member", gate).await;
+
+        tokio::time::timeout(Duration::from_secs(5), worker.run(shutdown))
+            .await
+            .expect("the worker stopped")
+            .expect("worker");
+
+        assert!(
+            !members.exists("a.txt").await,
+            "the expiry under way finished"
+        );
+        assert!(
+            members.exists("b.txt").await,
+            "no expiry started after shutdown"
+        );
+        assert!(
+            members.exists("c.txt").await,
+            "no expiry started after shutdown"
+        );
+
+        let restarted = members.worker("member", Arc::new(FixedGate(true))).await;
+        let resumed = restarted.run_once().await.expect("pass after restart");
+        assert_eq!(resumed.expired, 2);
+        assert!(!members.exists("b.txt").await);
+        assert!(!members.exists("c.txt").await);
     }
 }

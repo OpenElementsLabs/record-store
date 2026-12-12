@@ -285,7 +285,14 @@ pub trait EventRepository: Send + Sync {
     async fn delete_webhook(&self, id: WebhookId) -> Result<(), EventError>;
     async fn list_delivery_logs(&self, limit: usize)
     -> Result<Vec<WebhookDeliveryLog>, EventError>;
-    async fn deliver_due(&self, limit: usize) -> Result<usize, EventError>;
+    /// Attempts up to `limit` due deliveries, one at a time, and returns how
+    /// many it attempted. Once `cancellation` fires it starts no further one;
+    /// those not attempted stay pending for a later pass.
+    async fn deliver_due(
+        &self,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<usize, EventError>;
     async fn check_ready(&self) -> Result<(), EventError>;
 }
 
@@ -957,7 +964,11 @@ impl EventRepository for RedbEventRepository {
         .await?
     }
 
-    async fn deliver_due(&self, limit: usize) -> Result<usize, EventError> {
+    async fn deliver_due(
+        &self,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<usize, EventError> {
         let db = Arc::clone(&self.database);
         let due = tokio::task::spawn_blocking(move || {
             let read = db.begin_read().map_err(database_error)?;
@@ -977,8 +988,12 @@ impl EventRepository for RedbEventRepository {
             Ok::<_, EventError>(out)
         })
         .await??;
-        let count = due.len();
+        let mut count = 0;
         for pending in due {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            count += 1;
             if let Err(error) = self.deliver_one(pending.clone()).await {
                 warn!(event_id = %pending.event_id, webhook_id = %pending.webhook_id, %error, "webhook delivery attempt failed before HTTP dispatch");
                 self.record_attempt(
@@ -1028,7 +1043,7 @@ impl WebhookWorker {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         info!("webhook delivery worker started");
         loop {
-            tokio::select! { () = cancellation.cancelled() => { info!("webhook delivery worker stopped"); return Ok(()); }, _ = interval.tick() => { match self.repository.deliver_due(100).await { Ok(delivered) if delivered > 0 => info!(delivered, "processed webhook deliveries"), Ok(_) => {}, Err(error) => error!(%error, "webhook delivery scan failed"), } } }
+            tokio::select! { () = cancellation.cancelled() => { info!("webhook delivery worker stopped"); return Ok(()); }, _ = interval.tick() => { match self.repository.deliver_due(100, &cancellation).await { Ok(delivered) if delivered > 0 => info!(delivered, "processed webhook deliveries"), Ok(_) => {}, Err(error) => error!(%error, "webhook delivery scan failed"), } } }
         }
     }
 }
@@ -1325,10 +1340,146 @@ mod tests {
             .await
             .expect("reopen");
         assert_eq!(reopened.list_webhooks().await.expect("list").len(), 1);
-        assert_eq!(reopened.deliver_due(10).await.expect("delivery attempt"), 1);
+        assert_eq!(
+            reopened
+                .deliver_due(10, &CancellationToken::new())
+                .await
+                .expect("delivery attempt"),
+            1
+        );
         let logs = reopened.list_delivery_logs(10).await.expect("logs");
         assert_eq!(logs.len(), 1);
         assert!(!logs[0].success);
+    }
+
+    /// A webhook target that answers 200, but only once the test releases each
+    /// request. Every request it receives is reported on the returned channel.
+    async fn held_webhook_target() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let url = format!("http://{}/hook", listener.local_addr().expect("address"));
+        let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let permits = Arc::clone(&release);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let arrived = arrived.clone();
+                let permits = Arc::clone(&permits);
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    let _ = stream.read(&mut buffer).await;
+                    let _ = arrived.send(());
+                    permits.acquire().await.expect("release").forget();
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        (url, arrivals, release)
+    }
+
+    /// Shutdown must not wait for a whole batch: once cancelled, the worker
+    /// finishes the delivery in flight and starts no other. A delivery cut off
+    /// mid-request, as the shutdown deadline does, stays pending and is
+    /// attempted again after a restart.
+    #[tokio::test]
+    async fn cancellation_stops_a_batch_between_deliveries_and_keeps_the_rest_pending() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("events.redb");
+        let key = b"test webhook master key at least 32 bytes";
+        let config = WebhookConfig {
+            allow_http: true,
+            allow_private_networks: true,
+            ..WebhookConfig::default()
+        };
+        let (url, mut arrivals, release) = held_webhook_target().await;
+        let repository = Arc::new(
+            RedbEventRepository::open(&path, Some(key), config.clone())
+                .await
+                .expect("open"),
+        );
+        repository
+            .create_webhook(CreateWebhookRequest {
+                target_url: url,
+                event_types: vec![StorageEventType::ObjectCreated],
+                bucket_filter: None,
+                object_prefix_filter: None,
+                enabled: true,
+            })
+            .await
+            .expect("create webhook");
+        for index in 0..3 {
+            repository
+                .publish(
+                    &StorageEvent::new(StorageEventType::ObjectCreated, "uploads").object(
+                        format!("object-{index}"),
+                        None,
+                        Some(1),
+                    ),
+                )
+                .await
+                .expect("publish");
+        }
+
+        // Cancelled while the first delivery is in flight: it finishes, and
+        // the other two are not started.
+        let cancellation = CancellationToken::new();
+        let batch = tokio::spawn({
+            let repository = Arc::clone(&repository);
+            let cancellation = cancellation.clone();
+            async move { repository.deliver_due(10, &cancellation).await }
+        });
+        arrivals.recv().await.expect("first delivery arrives");
+        cancellation.cancel();
+        release.add_permits(1);
+        assert_eq!(batch.await.expect("batch task").expect("batch"), 1);
+        assert!(
+            arrivals.try_recv().is_err(),
+            "no delivery started after cancellation"
+        );
+
+        // The next pass is dropped mid-request, as the shutdown deadline would.
+        let interrupted = tokio::spawn({
+            let repository = Arc::clone(&repository);
+            async move { repository.deliver_due(10, &CancellationToken::new()).await }
+        });
+        arrivals.recv().await.expect("second delivery arrives");
+        interrupted.abort();
+        let _ = interrupted.await;
+        drop(repository);
+
+        // After a restart both remaining deliveries are attempted, the
+        // interrupted one included.
+        let reopened = RedbEventRepository::open(&path, Some(key), config)
+            .await
+            .expect("reopen");
+        release.add_permits(10);
+        assert_eq!(
+            reopened
+                .deliver_due(10, &CancellationToken::new())
+                .await
+                .expect("delivery after restart"),
+            2
+        );
+        let successes = reopened
+            .list_delivery_logs(10)
+            .await
+            .expect("logs")
+            .into_iter()
+            .filter(|log| log.success)
+            .count();
+        assert_eq!(
+            successes, 3,
+            "every event delivered once it was allowed to finish"
+        );
     }
 
     #[tokio::test]

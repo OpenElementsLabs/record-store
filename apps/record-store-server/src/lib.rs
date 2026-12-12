@@ -73,7 +73,9 @@ impl ServerRuntime {
         self.lifecycle_worker.activation_gate()
     }
 
-    /// Serves both listeners and applies the same shutdown signal to each.
+    /// Serves both listeners and runs the background workers until shutdown,
+    /// which starts on `shutdown` or on any failure and must finish within
+    /// `shutdown_grace_period`.
     pub async fn serve<F>(
         self,
         s3_listener: TcpListener,
@@ -94,89 +96,94 @@ impl ServerRuntime {
         let api_shutdown = cancellation.clone().cancelled_owned();
         let webhook_shutdown = cancellation.clone();
         let event_pump_shutdown = cancellation.clone();
+        let deadline_token = cancellation.clone();
         let lifecycle_shutdown = cancellation;
         let cleanup_shutdown = lifecycle_shutdown.clone();
         let cluster_shutdown = lifecycle_shutdown.clone();
         let clock_shutdown = lifecycle_shutdown.clone();
         let metrics_shutdown = lifecycle_shutdown.clone();
-        tokio::try_join!(
-            async {
-                record_store_api::serve(
-                    s3_listener,
-                    self.s3,
-                    s3_shutdown,
-                    self.shutdown_grace_period,
-                    self.header_read_timeout,
-                )
-                .await
-                .map_err(StartupError::Http)
-            },
-            async {
-                record_store_api::serve(
-                    api_listener,
-                    self.management,
-                    api_shutdown,
-                    self.shutdown_grace_period,
-                    self.header_read_timeout,
-                )
-                .await
-                .map_err(StartupError::Http)
-            },
-            async {
-                self.webhook_worker
-                    .run(webhook_shutdown)
+        let components = async {
+            tokio::join!(
+                stop_all_on_failure(&deadline_token, async {
+                    record_store_api::serve(
+                        s3_listener,
+                        self.s3,
+                        s3_shutdown,
+                        self.shutdown_grace_period,
+                        self.header_read_timeout,
+                    )
                     .await
-                    .map_err(StartupError::Events)
-            },
-            async {
-                // Drains what committed mutations already made durable, so a
-                // restart resumes delivery rather than starting from whatever
-                // happens next.
-                self.event_pump.run(event_pump_shutdown).await;
-                Ok::<(), StartupError>(())
-            },
-            async {
-                self.lifecycle_worker
-                    .run(lifecycle_shutdown)
+                    .map_err(StartupError::Http)
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    record_store_api::serve(
+                        api_listener,
+                        self.management,
+                        api_shutdown,
+                        self.shutdown_grace_period,
+                        self.header_read_timeout,
+                    )
                     .await
-                    .map_err(StartupError::Lifecycle)
-            },
-            async {
-                run_payload_cleanup(self.cleanup_storage, cleanup_shutdown).await;
-                Ok::<(), StartupError>(())
-            },
-            async {
-                run_clock_watermark(
-                    self.clock_services,
-                    self.clock_watermark_interval,
-                    clock_shutdown,
-                )
-                .await;
-                Ok::<(), StartupError>(())
-            },
-            async {
-                run_metrics_sampler(
-                    self.metrics_services,
-                    self.metrics_history,
-                    metrics_shutdown,
-                )
-                .await;
-                Ok::<(), StartupError>(())
-            },
-            async {
-                match self.cluster_process {
-                    Some(process) => process
-                        .supervise(cluster_shutdown.cancelled_owned())
+                    .map_err(StartupError::Http)
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    self.webhook_worker
+                        .run(webhook_shutdown)
                         .await
-                        .map_err(StartupError::Cluster),
-                    None => {
-                        cluster_shutdown.cancelled().await;
-                        Ok(())
+                        .map_err(StartupError::Events)
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    // Drains what committed mutations already made durable, so a
+                    // restart resumes delivery rather than starting from whatever
+                    // happens next.
+                    self.event_pump.run(event_pump_shutdown).await;
+                    Ok::<(), StartupError>(())
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    self.lifecycle_worker
+                        .run(lifecycle_shutdown)
+                        .await
+                        .map_err(StartupError::Lifecycle)
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    run_payload_cleanup(self.cleanup_storage, cleanup_shutdown).await;
+                    Ok::<(), StartupError>(())
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    run_clock_watermark(
+                        self.clock_services,
+                        self.clock_watermark_interval,
+                        clock_shutdown,
+                    )
+                    .await;
+                    Ok::<(), StartupError>(())
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    run_metrics_sampler(
+                        self.metrics_services,
+                        self.metrics_history,
+                        metrics_shutdown,
+                    )
+                    .await;
+                    Ok::<(), StartupError>(())
+                }),
+                stop_all_on_failure(&deadline_token, async {
+                    match self.cluster_process {
+                        Some(process) => process
+                            .supervise(cluster_shutdown.cancelled_owned())
+                            .await
+                            .map_err(StartupError::Cluster),
+                        None => {
+                            cluster_shutdown.cancelled().await;
+                            Ok(())
+                        }
                     }
-                }
-            },
-        )
-        .map(|_| ())
+                }),
+            )
+        };
+        let results =
+            with_shutdown_deadline(&deadline_token, self.shutdown_grace_period, components).await?;
+        <[_; 9]>::from(results).into_iter().collect()
     }
 }
 
@@ -707,6 +714,36 @@ async fn run_observation_loop<F, Fut>(
     }
 }
 
+/// Runs one listener or worker. If it fails, everything else is asked to shut
+/// down, so a single failure still ends in a drain rather than in dropping the
+/// rest mid-request.
+async fn stop_all_on_failure(
+    cancellation: &CancellationToken,
+    component: impl Future<Output = Result<(), StartupError>>,
+) -> Result<(), StartupError> {
+    let result = component.await;
+    if result.is_err() {
+        cancellation.cancel();
+    }
+    result
+}
+
+/// Runs `components` to completion. Once `cancellation` fires they have
+/// `deadline`, in total, to finish; whatever is still running then is dropped.
+async fn with_shutdown_deadline<T>(
+    cancellation: &CancellationToken,
+    deadline: Duration,
+    components: impl Future<Output = T>,
+) -> Result<T, StartupError> {
+    tokio::pin!(components);
+    tokio::select! {
+        finished = &mut components => Ok(finished),
+        () = cancellation.cancelled() => tokio::time::timeout(deadline, components)
+            .await
+            .map_err(|_| StartupError::ShutdownTimeout(deadline)),
+    }
+}
+
 async fn run_payload_cleanup(storage: Arc<dyn ObjectStore>, cancellation: CancellationToken) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -717,7 +754,7 @@ async fn run_payload_cleanup(storage: Arc<dyn ObjectStore>, cancellation: Cancel
                 info!("payload cleanup worker stopped");
                 return;
             }
-            _ = interval.tick() => match storage.cleanup_pending(1_000).await {
+            _ = interval.tick() => match storage.cleanup_pending(1_000, &cancellation).await {
                 Ok(completed) if completed > 0 => info!(completed, "processed deferred payload cleanup"),
                 Ok(_) => {},
                 Err(error) => tracing::error!(%error, "deferred payload cleanup scan failed"),
@@ -974,6 +1011,9 @@ pub enum StartupError {
     /// HTTP serving or graceful shutdown failed.
     #[error("HTTP lifecycle failed: {0}")]
     Http(record_store_api::ServerError),
+    /// Listeners and workers together outlasted the shutdown deadline.
+    #[error("shutdown did not finish within {0:?}")]
+    ShutdownTimeout(Duration),
     #[error("deriving the proof bundle signing key failed: {0}")]
     Proof(record_store_proof::ProofError),
 }
@@ -985,6 +1025,63 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+
+    /// Shutdown has one deadline for everything. Work that is still running
+    /// when it passes is dropped, and the server reports the overrun.
+    #[tokio::test]
+    async fn shutdown_ends_at_the_deadline_even_if_a_component_does_not() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let started = std::time::Instant::now();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            with_shutdown_deadline(
+                &cancellation,
+                Duration::from_millis(100),
+                std::future::pending::<()>(),
+            ),
+        )
+        .await
+        .expect("the deadline ended the shutdown");
+
+        assert!(matches!(result, Err(StartupError::ShutdownTimeout(_))));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+
+    /// A component that fails starts the same shutdown a signal would: the
+    /// others are told to stop and get to finish, and the failure is what the
+    /// server reports.
+    #[tokio::test]
+    async fn a_failing_component_shuts_the_others_down_within_the_deadline() {
+        let cancellation = CancellationToken::new();
+        let components = async {
+            tokio::join!(
+                stop_all_on_failure(&cancellation, async {
+                    Err(StartupError::ShutdownTimeout(Duration::ZERO))
+                }),
+                // Runs until told to stop, as every listener and worker does.
+                stop_all_on_failure(&cancellation, async {
+                    cancellation.cancelled().await;
+                    Ok(())
+                }),
+            )
+        };
+
+        // Bounded here too: if the failure did not start the shutdown, nothing
+        // would ever stop the other component.
+        let (failed, other) = tokio::time::timeout(
+            Duration::from_secs(5),
+            with_shutdown_deadline(&cancellation, Duration::from_secs(5), components),
+        )
+        .await
+        .expect("the failure shut the other component down")
+        .expect("finished within the deadline");
+
+        assert!(failed.is_err());
+        assert!(other.is_ok());
+        assert!(cancellation.is_cancelled());
+    }
 
     /// A supervised worker must never outlive its cancellation, even when the
     /// work it is doing never finishes.

@@ -607,8 +607,12 @@ impl EventRepository for FaultyOutbox {
         self.inner.list_events(query).await
     }
 
-    async fn deliver_due(&self, limit: usize) -> Result<usize, record_store_events::EventError> {
-        self.inner.deliver_due(limit).await
+    async fn deliver_due(
+        &self,
+        limit: usize,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<usize, record_store_events::EventError> {
+        self.inner.deliver_due(limit, cancellation).await
     }
 
     async fn check_ready(&self) -> Result<(), record_store_events::EventError> {
