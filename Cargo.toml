@@ -65,7 +65,7 @@ percent-encoding = "2.3.1"
 prost = "0.14.4"
 proptest = "1.9.0"
 protoc-bin-vendored = "3.2.0"
-redb = "4.2.0"
+redb = "5.0.1"
 # Test-only, to build a v2 database that the current redb can no longer write,
 # and prove the refusal names the release that converts it.
 redb-v2 = { package = "redb", version = "2.6.3" }
