@@ -105,7 +105,7 @@ async fn an_edit_made_directly_in_the_database_is_detected() {
     // what an operator editing the log would do, and it is exactly what a
     // durable-but-unchained log cannot notice.
     {
-        use redb::{ReadableDatabase, TableDefinition};
+        use redb::{ReadableDatabase, ReadableTable, TableDefinition};
         let events: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_events.v1");
         let index: TableDefinition<u64, &[u8]> = TableDefinition::new("audit_sequence.v1");
         let database = redb::Database::open(&path).expect("open raw");
@@ -171,7 +171,7 @@ async fn removing_a_record_breaks_the_link_of_its_successor() {
         }
     }
     {
-        use redb::{ReadableDatabase, TableDefinition};
+        use redb::{ReadableDatabase, ReadableTable, TableDefinition};
         let events: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_events.v1");
         let index: TableDefinition<u64, &[u8]> = TableDefinition::new("audit_sequence.v1");
         let database = redb::Database::open(&path).expect("open raw");

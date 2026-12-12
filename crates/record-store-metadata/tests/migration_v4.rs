@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use record_store_core::Timestamp;
 use record_store_metadata::{METADATA_SCHEMA_VERSION, MetadataRepository, RedbMetadataRepository};
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde_json::json;
 use uuid::Uuid;
 

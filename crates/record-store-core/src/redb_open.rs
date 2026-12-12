@@ -52,7 +52,7 @@ pub fn open_database_with_cache(
 
 #[cfg(test)]
 mod tests {
-    use redb::{ReadableDatabase, TableDefinition};
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
     use tempfile::tempdir;
 
     use super::*;
