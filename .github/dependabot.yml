@@ -68,10 +68,24 @@ updates:
         patterns: ["*"]
 
   # Both production Dockerfiles live here; this keeps the digest pins current.
+  # The rust tag must equal rust-toolchain.toml and the node major the one CI
+  # uses, so those move only together with the other pins (ART-TOOLCHAIN).
   - package-ecosystem: docker
     directory: /deploy/docker
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
     groups:
       base-images:
         patterns: ["*"]
+
+  # Proposes new Rust releases; bump the rust image and CI pins on the same
+  # branch, or ART-TOOLCHAIN fails.
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly

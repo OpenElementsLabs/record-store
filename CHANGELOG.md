@@ -32,6 +32,18 @@ publishes, so keep it factual and written for the people upgrading.
   dates in headers, and the microseconds the audit chain hashes. Two edge cases
   differ: a leap second (`:60`) in an incoming date is read as `:59`, and the
   latest representable time is the end of the year 9999.
+- **The console image runs on Node.js 24 again**, the version the console is
+  tested with in CI and the one the documentation names. Its base image had been
+  moved to Node.js 26 by an automated update.
+- **The server image's build stage uses the `rust:1.97.1` image**, the release
+  `rust-toolchain.toml` pins. The binaries were already compiled with 1.97.1, but
+  the image named a newer release and downloaded 1.97.1 on every build.
+
+### Added
+
+- **`record-store version` names the compiler that built the binary**, on a new
+  `rustc` line (and a `rustc` field with `--json`). The server's startup log line
+  carries it too.
 
 ### Security
 

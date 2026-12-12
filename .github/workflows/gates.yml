@@ -396,7 +396,7 @@ jobs:
         run: |
           set -euo pipefail
           selected=()
-          for gate in DOC-BOUNDARY SEC-SECRETS; do
+          for gate in DOC-BOUNDARY SEC-SECRETS ART-TOOLCHAIN; do
             [[ " $GATES " == *" $gate "* ]] && selected+=("$gate")
           done
           [[ ${#selected[@]} -eq 0 ]] || GATE_EVALUATE=0 tests/gates/run-stage.sh "$STAGE" out "${selected[@]}"

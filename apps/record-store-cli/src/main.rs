@@ -1044,10 +1044,13 @@ async fn main() -> Result<()> {
             // `--version` stays one line for scripts; this names the build too.
             let version = env!("CARGO_PKG_VERSION");
             let commit = record_store_server::BUILD_COMMIT;
+            let rustc = record_store_server::BUILD_RUSTC;
             if json {
-                print_json(&serde_json::json!({ "version": version, "commit": commit }))?;
+                print_json(
+                    &serde_json::json!({ "version": version, "commit": commit, "rustc": rustc }),
+                )?;
             } else {
-                println!("record-store {version}\ncommit {commit}");
+                println!("record-store {version}\ncommit {commit}\nrustc {rustc}");
             }
         }
         Command::Server(arguments) => match arguments.command {

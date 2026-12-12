@@ -3,20 +3,26 @@
 # The console is a client of the management API, never a second source of truth.
 # It is deliberately a separate image so a headless Record Store deployment carries no
 # frontend, and so the console can be upgraded independently.
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS deps
+#
+# Every stage uses the same image, so the Node.js that builds the console is the
+# one that runs it. Its major version is the one CI tests the console with
+# (setup-node in .github/workflows/gates.yml); ART-TOOLCHAIN
+# (tests/gates/toolchain_versions.py) fails when the two differ.
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS deps
 WORKDIR /app
 COPY console/package.json console/package-lock.json ./
 RUN npm ci --ignore-scripts
 
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS builder
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY console/ ./
 # The upstream API address is read at runtime, so the build stays deployment
-# agnostic and no localhost assumption is baked into the bundle.
-RUN npm run build
+# agnostic and no localhost assumption is baked into the bundle. The build log
+# names the Node.js and npm versions that produced the bundle.
+RUN echo "node $(node --version), npm $(npm --version)" && npm run build
 
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS runtime
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS runtime
 WORKDIR /app
 RUN groupadd --system --gid 10002 console \
     && useradd --system --uid 10002 --gid console --home-dir /nonexistent --shell /usr/sbin/nologin console

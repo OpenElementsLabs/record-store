@@ -15,7 +15,7 @@
 # of the rules produced a decision. See release/README.md.
 
 schema = 1
-matrix_version = "2026.10.08-1"
+matrix_version = "2026.12.06-1"
 scope = "standalone"
 
 # Stages, cheapest first. A stage includes every gate listed for it; "candidate"
@@ -661,6 +661,32 @@ timeout_minutes = 45
 infra_retries = 1
 binds_artifact = false
 limitations = "20 s per target is a smoke run, not a search; the scheduled stage runs 30 minutes split evenly across the targets, leaving 15 minutes for the build."
+[gate.reuse]
+max_age_days = 0
+
+[[gate]]
+id = "ART-TOOLCHAIN"
+title = "One Rust and one Node.js version per artifact"
+area = "artifact"
+guarantee = """The server image builds from the rust image of the release rust-toolchain.toml pins, and every \
+pinned CI toolchain is that release. Every stage of the console image uses one node image, whose major version is the \
+one CI tests the console with."""
+modes = ["standalone"]
+platforms = ["any"]
+stages = ["pr", "integration", "candidate"]
+blocking = true
+command = "python3 tests/gates/toolchain_versions.py"
+environment = "python3 3.11 or later"
+fixtures = "rust-toolchain.toml, deploy/docker/Dockerfile, deploy/docker/Dockerfile.console, .github/workflows/"
+failure_injection = "none"
+evidence = "job log"
+implementation = ["tests/gates/toolchain_versions.py"]
+timeout_minutes = 5
+infra_retries = 0
+binds_artifact = false
+limitations = """Textual: it reads what the files declare; the binaries report the rustc that actually built \
+them (`record-store version`). The nightly fuzz toolchain is exempt. Node.js is compared by major version; the image \
+digest fixes the exact release."""
 [gate.reuse]
 max_age_days = 0
 
