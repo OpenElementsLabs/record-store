@@ -62,16 +62,19 @@ class Expected:
     objects: dict[tuple[str, str], str] = field(default_factory=dict)  # (bucket,key) -> sha
     versions: dict[tuple[str, str, str], str] = field(default_factory=dict)  # (bucket,key,version) -> sha
     ambiguous: dict[tuple[str, str], set[str]] = field(default_factory=dict)  # may hold any of these
-    acknowledged_writes: list[tuple[str, str]] = field(default_factory=list)
+    # Every acknowledged change, one entry each, identified by the version it
+    # created: an overwrite is a change of its own and owes an event of its own,
+    # even though the key already has one from the write before it.
+    acknowledged_writes: list[tuple[str, str, str]] = field(default_factory=list)  # (bucket,key,version)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def acknowledge(self, bucket: str, key: str, digest: str, version: str | None = None) -> None:
+    def acknowledge(self, bucket: str, key: str, digest: str, version: str, versioned: bool = False) -> None:
         with self.lock:
             self.objects[(bucket, key)] = digest
             self.ambiguous.pop((bucket, key), None)
-            if version:
+            if versioned:
                 self.versions[(bucket, key, version)] = digest
-            self.acknowledged_writes.append((bucket, key))
+            self.acknowledged_writes.append((bucket, key, version))
 
     def maybe(self, bucket: str, key: str, digest: str) -> None:
         with self.lock:
@@ -81,6 +84,18 @@ class Expected:
             allowed.add(digest)
 
 
+def unmatched_changes(acknowledged: list[tuple[str, str, str]], events: list[dict]) -> list[str]:
+    """Each acknowledged change for which no write event names the same bucket,
+    key and version. An earlier event for the key does not count: it reports a
+    different change."""
+    seen = {
+        (event.get("bucket"), event.get("object"), event.get("version_id"))
+        for event in events
+        if event.get("type") in {"object.created", "object.updated", "multipart.completed"}
+    }
+    return sorted(f"{b}/{k}@{v}" for (b, k, v) in set(acknowledged) if (b, k, v) not in seen)
+
+
 def seed_committed(gate: Gate, server: Server, rng: random.Random, expected: Expected) -> None:
     client = server.s3()
     client.create_bucket(Bucket="committed")
@@ -88,19 +103,19 @@ def seed_committed(gate: Gate, server: Server, rng: random.Random, expected: Exp
     client.put_bucket_versioning(Bucket="versioned", VersioningConfiguration={"Status": "Enabled"})
     for index in range(40):
         body = rng.randbytes(rng.randint(0, 64 * 1024))
-        client.put_object(Bucket="committed", Key=f"small/{index:03d}", Body=body)
-        expected.acknowledge("committed", f"small/{index:03d}", sha256_bytes(body))
+        response = client.put_object(Bucket="committed", Key=f"small/{index:03d}", Body=body)
+        expected.acknowledge("committed", f"small/{index:03d}", sha256_bytes(body), response["VersionId"])
     for index in range(2):
         body = rng.randbytes(6 * MIB)
-        client.put_object(Bucket="committed", Key=f"large/{index}", Body=body)
-        expected.acknowledge("committed", f"large/{index}", sha256_bytes(body))
+        response = client.put_object(Bucket="committed", Key=f"large/{index}", Body=body)
+        expected.acknowledge("committed", f"large/{index}", sha256_bytes(body), response["VersionId"])
     target = rng.randbytes(2 * MIB)
-    client.put_object(Bucket="committed", Key="overwrite-target", Body=target)
-    expected.acknowledge("committed", "overwrite-target", sha256_bytes(target))
+    response = client.put_object(Bucket="committed", Key="overwrite-target", Body=target)
+    expected.acknowledge("committed", "overwrite-target", sha256_bytes(target), response["VersionId"])
     for _ in range(3):
         body = rng.randbytes(rng.randint(1, 256 * 1024))
-        version = client.put_object(Bucket="versioned", Key="doc", Body=body)["VersionId"]
-        expected.acknowledge("versioned", "doc", sha256_bytes(body), version)
+        response = client.put_object(Bucket="versioned", Key="doc", Body=body)
+        expected.acknowledge("versioned", "doc", sha256_bytes(body), response["VersionId"], versioned=True)
     upload = client.create_multipart_upload(Bucket="committed", Key="multipart-done")
     first, second = rng.randbytes(5 * MIB), rng.randbytes(MIB)
     parts = []
@@ -112,7 +127,10 @@ def seed_committed(gate: Gate, server: Server, rng: random.Random, expected: Exp
     client.complete_multipart_upload(
         Bucket="committed", Key="multipart-done", UploadId=upload["UploadId"], MultipartUpload={"Parts": parts}
     )
-    expected.acknowledge("committed", "multipart-done", sha256_bytes(first + second))
+    # The completion reports its version in the response document, which boto3
+    # does not surface; nothing else writes this key, so HEAD names the same one.
+    completed = client.head_object(Bucket="committed", Key="multipart-done")
+    expected.acknowledge("committed", "multipart-done", sha256_bytes(first + second), completed["VersionId"])
     gate.context.setdefault("seeded_objects", len(expected.objects))
 
 
@@ -130,7 +148,7 @@ def crash_iteration(gate: Gate, server: Server, rng: random.Random, expected: Ex
             response = client.put_object(Bucket=bucket, Key=key, Body=SlowBody(body), ContentLength=len(body))
         except (BotoCoreError, ClientError, OSError):
             return
-        expected.acknowledge(bucket, key, digest, response.get("VersionId") if version_key else None)
+        expected.acknowledge(bucket, key, digest, response["VersionId"], versioned=version_key)
 
     def burst():
         index = 0
@@ -140,10 +158,10 @@ def crash_iteration(gate: Gate, server: Server, rng: random.Random, expected: Ex
             digest = sha256_bytes(body)
             expected.maybe("committed", key, digest)
             try:
-                client.put_object(Bucket="committed", Key=key, Body=body)
+                response = client.put_object(Bucket="committed", Key=key, Body=body)
             except (BotoCoreError, ClientError, OSError):
                 return
-            expected.acknowledge("committed", key, digest)
+            expected.acknowledge("committed", key, digest, response["VersionId"])
             index += 1
 
     # One multipart upload is carried across the crash: a part acknowledged
@@ -318,25 +336,23 @@ def verify(gate: Gate, server: Server, expected: Expected, multipart: dict, labe
     gate.check(f"{label}: storage inspection was not truncated", inspection.get("truncated") is False)
 
     # A committed change always produces its event (administration/events-and-webhooks.md).
+    # Every acknowledged change needs its own event, matched by version: an
+    # overwrite whose event was lost must not pass on the event of the write
+    # before it.
     deadline = time.monotonic() + 20
     missing_events: list[str] = []
     while True:
-        seen: dict[tuple[str, str], set[str]] = {}
+        events: list[dict] = []
         duplicates = []
         by_id: dict[str, tuple] = {}
         for bucket in ("committed", "versioned"):
             for event in all_events(server, bucket):
-                if event.get("object"):
-                    seen.setdefault((bucket, event["object"]), set()).add(event["type"])
+                events.append(event)
                 identity = (event["type"], event.get("bucket"), event.get("object"), event.get("version_id"))
                 if event["id"] in by_id and by_id[event["id"]] != identity:
                     duplicates.append(event["id"])
                 by_id[event["id"]] = identity
-        missing_events = sorted(
-            f"{b}/{k}"
-            for (b, k) in set(expected.acknowledged_writes)
-            if not ({"object.created", "object.updated", "multipart.completed"} & seen.get((b, k), set()))
-        )
+        missing_events = unmatched_changes(expected.acknowledged_writes, events)
         if not missing_events or time.monotonic() > deadline:
             break
         time.sleep(1)
@@ -346,10 +362,10 @@ def verify(gate: Gate, server: Server, expected: Expected, multipart: dict, labe
     # crash that really lost an event are reported as different failures.
     lost = []
     for entry in missing_events:
-        bucket, key = entry.split("/", 1)
+        bucket, rest = entry.split("/", 1)
+        key, version = rest.rsplit("@", 1)
         page = server.api("GET", "/api/v1/events?" + urllib.parse.urlencode({"bucket": bucket, "prefix": key, "limit": "1000"}))
-        kinds = {e["type"] for e in page.get("events", []) if e.get("object") == key}
-        if not ({"object.created", "object.updated", "multipart.completed"} & kinds):
+        if unmatched_changes([(bucket, key, version)], page.get("events", [])):
             lost.append(entry)
     gate.check(f"{label}: every acknowledged write produced its storage event", not lost, lost[:10])
     gate.check(f"{label}: the paginated storage-event walk returns every event",
