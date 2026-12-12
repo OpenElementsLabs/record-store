@@ -1,7 +1,26 @@
 # Code owners for Record Store.
 #
-# Maintainers own every path, so they are asked to review every pull request.
-# The "Maintainer approval required" ruleset on main makes their approval
-# mandatory: an approval from anyone else alone does not let a pull request merge.
+# A pull request needs an approval from an owner of every file it changes. When
+# several rules match a file, the last one wins.
+#
+# Committers or maintainers can approve most changes. Only maintainers can
+# approve changes to how pull requests are reviewed, how code is built, gated
+# and released, and the project's security and licensing policy.
+#
+# A file with several owners needs an approval from only one of them, so never
+# add committers to a maintainer-only rule below.
 
-*       @OpenElementsLabs/record-store-maintainers
+*                       @OpenElementsLabs/record-store-maintainers @OpenElementsLabs/record-store-committers
+
+# Review rules (this file), CI workflows, release scripts and Dependabot.
+/.github/               @OpenElementsLabs/record-store-maintainers
+
+# Release gates, gate exceptions and the dependency audit.
+/release/               @OpenElementsLabs/record-store-maintainers
+/tests/gates/           @OpenElementsLabs/record-store-maintainers
+/tests/rust-audit.sh    @OpenElementsLabs/record-store-maintainers
+
+# Secret scanning, security policy and license.
+/.gitleaks.toml         @OpenElementsLabs/record-store-maintainers
+/SECURITY.md            @OpenElementsLabs/record-store-maintainers
+/LICENSE                @OpenElementsLabs/record-store-maintainers
