@@ -327,77 +327,166 @@ async fn overwrite_failure_preserves_old_object_and_success_replaces_it() {
     assert_eq!(usage.bytes_used, 11);
 }
 
-#[tokio::test]
+/// Size of every payload in the concurrency test: many download chunks, so a
+/// reader that has taken one chunk is still holding the object open.
+const CONCURRENT_PAYLOAD_SIZE: usize = 128 * 1024;
+
+/// A payload no other tag produces. The position takes part, so bytes from two
+/// writes, or from two places in one write, never combine into a match.
+fn concurrent_payload(tag: u8) -> Vec<u8> {
+    (0..CONCURRENT_PAYLOAD_SIZE)
+        .map(|index| tag.wrapping_mul(37) ^ (index % 251) as u8)
+        .collect()
+}
+
+/// The tag of the complete payload `body` is, if it is one of `0..=last`.
+fn payload_tag(body: &[u8], last: u8) -> Option<u8> {
+    (0..=last).find(|tag| body == concurrent_payload(*tag))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_reads_and_same_key_writes_publish_only_complete_objects() {
+    const WRITERS: u8 = 8;
+    // Open the object before any write publishes and finish after all have.
+    const HELD_READERS: usize = 4;
+    // Read the key over and over while the writes publish.
+    const RACING_READERS: usize = 4;
+    const RACING_READS: usize = 16;
+
     let (_directory, storage, _repository, bucket) = store().await;
     let storage = Arc::new(storage);
+    let request = move |body| PutObjectRequest {
+        bucket_id: bucket.id,
+        key: ObjectKey::new("concurrent/object").expect("key"),
+        content_type: None,
+        custom_metadata: BTreeMap::new(),
+        expected_checksum: None,
+        object_id: None,
+        protocol_etag: None,
+        object_lock: None,
+        origin: WriteOrigin::Direct,
+        body,
+    };
+    let get = move || GetObjectRequest {
+        bucket_id: bucket.id,
+        key: ObjectKey::new("concurrent/object").expect("key"),
+        range: None,
+    };
+    let original = Bytes::from(concurrent_payload(0));
     storage
-        .put(put_request(
-            bucket.id,
-            "concurrent/read",
-            &[b"readable payload"],
-        ))
+        .put(request(upload_stream(stream::once(
+            async move { Ok(original) },
+        ))))
         .await
-        .expect("put read fixture");
-    let mut readers = Vec::new();
-    for _ in 0..8 {
-        let storage = Arc::clone(&storage);
-        readers.push(tokio::spawn(async move {
-            let result = storage
-                .get(GetObjectRequest {
-                    bucket_id: bucket.id,
-                    key: ObjectKey::new("concurrent/read").expect("key"),
-                    range: None,
-                })
-                .await
-                .expect("concurrent get");
-            collect(result.body).await.expect("concurrent body")
-        }));
-    }
-    for reader in readers {
-        assert_eq!(reader.await.expect("reader task"), b"readable payload");
-    }
+        .expect("put original");
+
+    // Released once every writer is mid-upload and every reader is in place.
+    let in_flight = Arc::new(tokio::sync::Barrier::new(
+        usize::from(WRITERS) + HELD_READERS + RACING_READERS,
+    ));
+    // Released once every write has returned.
+    let published = Arc::new(tokio::sync::Barrier::new(HELD_READERS + 1));
 
     let mut writers = Vec::new();
-    for index in 0_u8..8 {
+    for tag in 1..=WRITERS {
         let storage = Arc::clone(&storage);
+        let in_flight = Arc::clone(&in_flight);
+        let payload = Bytes::from(concurrent_payload(tag));
+        let (head, tail) = (payload.slice(..1024), payload.slice(1024..));
+        // Send the first bytes, then hold the rest until all writes are open.
+        let body = stream::once(async move { Ok(head) }).chain(stream::once(async move {
+            in_flight.wait().await;
+            Ok(tail)
+        }));
         writers.push(tokio::spawn(async move {
-            let payload = Bytes::from(vec![index; 32 * 1024]);
             storage
-                .put(PutObjectRequest {
-                    bucket_id: bucket.id,
-                    key: ObjectKey::new("concurrent/write").expect("key"),
-                    content_type: None,
-                    custom_metadata: BTreeMap::new(),
-                    expected_checksum: None,
-                    object_id: None,
-                    protocol_etag: None,
-                    object_lock: None,
-                    origin: WriteOrigin::Direct,
-                    body: upload_stream(stream::once(async move { Ok(payload) })),
-                })
+                .put(request(upload_stream(body)))
                 .await
-                .expect("concurrent put")
+                .expect("concurrent put");
         }));
     }
-    for writer in writers {
-        writer.await.expect("writer task");
+
+    let mut held_readers = Vec::new();
+    for _ in 0..HELD_READERS {
+        let storage = Arc::clone(&storage);
+        let in_flight = Arc::clone(&in_flight);
+        let published = Arc::clone(&published);
+        held_readers.push(tokio::spawn(async move {
+            let mut body = storage.get(get()).await.expect("held get").body;
+            let mut read = body
+                .next()
+                .await
+                .expect("first chunk")
+                .expect("chunk")
+                .to_vec();
+            assert!(
+                read.len() < CONCURRENT_PAYLOAD_SIZE,
+                "the read is still open"
+            );
+            in_flight.wait().await;
+            published.wait().await;
+            read.extend(collect(body).await.expect("rest of held read"));
+            read
+        }));
     }
-    let final_object = storage
-        .get(GetObjectRequest {
-            bucket_id: bucket.id,
-            key: ObjectKey::new("concurrent/write").expect("key"),
-            range: None,
-        })
-        .await
-        .expect("final object");
+
+    let mut racing_readers = Vec::new();
+    for _ in 0..RACING_READERS {
+        let storage = Arc::clone(&storage);
+        let in_flight = Arc::clone(&in_flight);
+        racing_readers.push(tokio::spawn(async move {
+            in_flight.wait().await;
+            let mut reads = Vec::new();
+            for _ in 0..RACING_READS {
+                let result = storage.get(get()).await.expect("racing get");
+                reads.push(collect(result.body).await.expect("racing body"));
+            }
+            reads
+        }));
+    }
+
+    // A task that panics never reaches its barrier, which would leave the rest
+    // waiting forever; fail instead. The panic itself is printed above.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        for writer in writers {
+            writer.await.expect("writer task");
+        }
+        published.wait().await;
+    })
+    .await
+    .expect("every write finished");
+
+    for reader in held_readers {
+        let read = reader.await.expect("held reader task");
+        // Opened before any write published: the original, whole, even though
+        // its payload has since been replaced.
+        assert_eq!(
+            payload_tag(&read, WRITERS),
+            Some(0),
+            "held read of {} bytes",
+            read.len()
+        );
+    }
+    for reader in racing_readers {
+        for read in reader.await.expect("racing reader task") {
+            assert!(
+                payload_tag(&read, WRITERS).is_some(),
+                "a racing read of {} bytes is no complete object",
+                read.len()
+            );
+        }
+    }
+
+    let final_object = storage.get(get()).await.expect("final object");
     let final_body = collect(final_object.body).await.expect("final body");
-    assert_eq!(final_body.len(), 32 * 1024);
-    assert!(final_body.iter().all(|byte| *byte == final_body[0]));
+    assert!(
+        matches!(payload_tag(&final_body, WRITERS), Some(tag) if tag != 0),
+        "the last write replaced the original"
+    );
     storage
         .verify(VerifyObjectRequest {
             bucket_id: bucket.id,
-            key: ObjectKey::new("concurrent/write").expect("key"),
+            key: ObjectKey::new("concurrent/object").expect("key"),
         })
         .await
         .expect("verify final object");

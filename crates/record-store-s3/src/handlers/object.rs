@@ -1460,7 +1460,9 @@ mod tests {
     }
 
     /// The whole point of multipart is assembling one object from parts. The
-    /// completed object has to be the concatenation, in manifest order.
+    /// completed object has to be the concatenation, in manifest order, byte
+    /// for byte: the same length is not enough, because parts in the wrong
+    /// order have the same length.
     #[tokio::test]
     async fn a_completed_multipart_upload_assembles_its_parts_in_order() {
         let (_directory, application, _credentials) = test_router().await;
@@ -1518,14 +1520,17 @@ mod tests {
         .await;
         assert_eq!(completed.status(), StatusCode::OK);
 
-        let head = send(&application, Method::HEAD, "/photos/big.bin", b"", &[]).await;
-        assert_eq!(head.status(), StatusCode::OK);
-        assert_eq!(
-            head.headers()
-                .get("content-length")
-                .and_then(|value| value.to_str().ok()),
-            Some((first.len() + 4).to_string().as_str()),
-            "the object is the concatenation of its parts"
+        let object = send(&application, Method::GET, "/photos/big.bin", b"", &[]).await;
+        assert_eq!(object.status(), StatusCode::OK);
+        let body = body_bytes(object).await;
+
+        let expected = [first.as_slice(), b"tail"].concat();
+        // Comparing bytes, unlike comparing lengths, tells the parts' order apart.
+        assert_ne!(expected, [b"tail", first.as_slice()].concat());
+        assert!(
+            body == expected,
+            "the object is not its parts concatenated in order ({} bytes)",
+            body.len()
         );
     }
 

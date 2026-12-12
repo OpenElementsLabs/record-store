@@ -258,14 +258,18 @@ pub(crate) fn presigned_request(
     request
 }
 
-pub(crate) async fn body_text(response: Response) -> String {
-    let body = response
+pub(crate) async fn body_bytes(response: Response) -> Vec<u8> {
+    response
         .into_body()
         .collect()
         .await
         .expect("response body")
-        .to_bytes();
-    String::from_utf8(body.to_vec()).expect("UTF-8 response")
+        .to_bytes()
+        .to_vec()
+}
+
+pub(crate) async fn body_text(response: Response) -> String {
+    String::from_utf8(body_bytes(response).await).expect("UTF-8 response")
 }
 
 pub(crate) fn xml_value<'a>(document: &'a str, element: &str) -> Option<&'a str> {
