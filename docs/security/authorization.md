@@ -54,10 +54,15 @@ Read-only. `GET` requests only, to a fixed list of routes:
 | Category | Routes |
 | --- | --- |
 | Identity | `/api/v1/auth/session`, `/api/v1/system/info` |
-| Trails | `/api/v1/audit/events`, `/api/v1/events` |
+| Trails | `/api/v1/audit/events`, `/api/v1/audit/chain`, `/api/v1/audit/export`, `/api/v1/audit/export/manifest`, `/api/v1/events` |
+| Retention | `/api/v1/reports/retention`, `/api/v1/buckets/{bucket}/object-lock`, `/api/v1/buckets/{bucket}/object-lock/{key}` |
 | Storage | `/api/v1/storage/status`, `/api/v1/storage/usage`, `/api/v1/storage/inspect`, `/api/v1/buckets` |
 | Webhooks | `/api/v1/webhooks`, `/api/v1/webhook-deliveries` |
-| Capabilities | Share and embed **metadata**, and `/api/v1/sharing/settings` |
+| Capabilities | `/api/v1/sharing/settings`, and share and embed **metadata**: `/api/v1/shares/{id}`, `/api/v1/embeds/{id}`, `/api/v1/buckets/{bucket}/object-shares/{key}`, `/api/v1/buckets/{bucket}/object-embeds/{key}` |
+
+Every role is checked against the route a request matched, never against the text of
+its path. A bucket or object name is part of the path, and no name widens what a role
+may do.
 
 !!! note "An auditor may not read a capability's URL"
     Share and embed metadata is readable — that a link exists, what it grants, when it
