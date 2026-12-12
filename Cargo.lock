@@ -2113,7 +2113,7 @@ dependencies = [
  "futures-util",
  "hex",
  "record-store-core",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2133,7 +2133,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "record-store-core",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2176,7 +2176,7 @@ dependencies = [
  "hex",
  "proptest",
  "record-store-core",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2211,7 +2211,7 @@ dependencies = [
  "record-store-cluster",
  "record-store-core",
  "record-store-metadata",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -2229,7 +2229,7 @@ dependencies = [
  "jiff",
  "proptest",
  "redb 2.6.3",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -2267,7 +2267,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "record-store-core",
- "redb 4.5.0",
+ "redb 5.0.1",
  "reqwest",
  "serde",
  "serde_json",
@@ -2290,7 +2290,7 @@ dependencies = [
  "record-store-metadata",
  "record-store-service",
  "record-store-storage",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -2306,7 +2306,7 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "record-store-core",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -2525,7 +2525,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "record-store-core",
- "redb 4.5.0",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2577,9 +2577,9 @@ dependencies = [
 
 [[package]]
 name = "redb"
-version = "4.5.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b317ef681e18f6091efbfab532eaf924a135c492d9d0299d0fbfae07e92a39b"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]
