@@ -47,6 +47,13 @@ publishes, so keep it factual and written for the people upgrading.
 
 ### Fixed
 
+- **Shutdown finishes within `server.shutdown_grace_period_seconds`.** The setting
+  used to bound only HTTP draining, so a batch of slow webhook deliveries could keep
+  the process running until the service manager killed it. It now covers the whole
+  shutdown: each background worker finishes the item it is on and starts no other.
+  An unfinished webhook delivery is sent again after the restart, so a receiver may
+  see it twice.
+
 - **Storage discovery no longer blocks server threads.** Reading the mount table and
   measuring each mount now run off the async runtime, with a five-second deadline.
   At most four mounts are measured at once. A mount that fails or does not answer

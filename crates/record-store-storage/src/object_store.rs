@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use record_store_core::{ObjectMetadata, UploadedPart};
 use record_store_metadata::DeleteObjectResult;
+use tokio_util::sync::CancellationToken;
 
 use crate::*;
 
@@ -64,6 +65,12 @@ pub trait ObjectStore: Send + Sync {
         request: StorageRepairRequest,
     ) -> Result<StorageRepairResult, StorageError>;
 
-    /// Processes a bounded page of durable payload garbage.
-    async fn cleanup_pending(&self, limit: usize) -> Result<usize, StorageError>;
+    /// Processes a bounded page of durable payload garbage, one payload at a
+    /// time. Once `cancellation` fires it starts no further one; the rest stay
+    /// recorded for a later pass.
+    async fn cleanup_pending(
+        &self,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<usize, StorageError>;
 }

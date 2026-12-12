@@ -172,7 +172,11 @@ impl ObjectService {
             return Err(ServiceError::MultipartUploadNotFound);
         }
         self.metadata.abort_multipart_upload(upload_id).await?;
-        if let Err(error) = self.storage.cleanup_pending(10_000).await {
+        if let Err(error) = self
+            .storage
+            .cleanup_pending(10_000, &tokio_util::sync::CancellationToken::new())
+            .await
+        {
             tracing::warn!(%error, %upload_id, "multipart abort payload cleanup deferred");
         }
         Ok(())

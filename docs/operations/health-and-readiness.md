@@ -180,10 +180,12 @@ Common causes:
 
 ## Graceful shutdown
 
-On `SIGTERM` the server stops accepting new requests and drains in-flight ones within
-`server.shutdown_grace_period_seconds` (default 30, range 1–300).
+On `SIGTERM` the server stops accepting new requests, drains in-flight ones, and lets
+each background worker finish the item it is on, all within
+`server.shutdown_grace_period_seconds` (default 30, range 1–300). An unfinished webhook
+delivery is sent again after the restart, so its receiver may see it twice.
 
-Give your orchestrator at least that long:
+Give your orchestrator longer than that:
 
 ```bash
 docker stop --time 40 record-store

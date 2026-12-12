@@ -24,7 +24,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
     sync::RwLock,
 };
-use tokio_util::io::ReaderStream;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -341,7 +341,9 @@ impl LocalFilesystemStore {
 
     async fn recover_pending_cleanup(&self) -> Result<(), StorageError> {
         loop {
-            let completed = self.cleanup_pending(10_000).await?;
+            let completed = self
+                .cleanup_pending(10_000, &CancellationToken::new())
+                .await?;
             if completed == 0 {
                 return Ok(());
             }
@@ -977,9 +979,16 @@ impl ObjectStore for LocalFilesystemStore {
         })
     }
 
-    async fn cleanup_pending(&self, limit: usize) -> Result<usize, StorageError> {
+    async fn cleanup_pending(
+        &self,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<usize, StorageError> {
         let mut completed = 0_usize;
         for object_id in self.metadata.pending_cleanup(limit.min(10_000)).await? {
+            if cancellation.is_cancelled() {
+                break;
+            }
             let path = self.layout.payload_path(object_id);
             match fs::remove_file(path).await {
                 Ok(()) => {
@@ -1507,7 +1516,10 @@ mod tests {
             .await
             .expect("delete");
 
-        store.cleanup_pending(10).await.expect("cleanup");
+        store
+            .cleanup_pending(10, &CancellationToken::new())
+            .await
+            .expect("cleanup");
 
         assert!(
             store
