@@ -20,7 +20,7 @@ standalone binaries, and as source you can build yourself.
 | Linux packages | A distribution with systemd; Debian 11 or RHEL 8 onwards |
 | Helm chart | Kubernetes 1.25 or newer, Helm 3 |
 | Binary archives | Linux on `amd64` or `arm64` |
-| From source | Rust 1.97.1 (pinned by `rust-toolchain.toml`), a C toolchain |
+| From source | Rust 1.100.1 (pinned by `rust-toolchain.toml`), a C toolchain |
 | Web console | Node.js 24, in addition to one of the above |
 
 A system `protoc` is **not** required. The build vendors what it needs.

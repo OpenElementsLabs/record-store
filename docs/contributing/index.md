@@ -39,7 +39,7 @@ Clippy runs with `-D warnings`. A warning is a failure.
 | | |
 | --- | --- |
 | Edition | 2024 |
-| Toolchain | Pinned to 1.97.1 by `rust-toolchain.toml` |
+| Toolchain | Pinned to 1.100.1 by `rust-toolchain.toml` |
 | `unsafe_code` | **`forbid`** at the workspace level |
 | `dbg!`, `todo!`, `unimplemented!` | `deny` |
 

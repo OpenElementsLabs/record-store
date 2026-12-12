@@ -129,14 +129,14 @@ pub fn root(record_hashes: &[Digest32]) -> Option<Digest32> {
 /// Reduces one level of the tree to its parents.
 fn combine(level: &[Digest32]) -> Vec<Digest32> {
     let mut next = Vec::with_capacity(level.len().div_ceil(2));
-    let mut pairs = level.chunks_exact(2);
-    for pair in &mut pairs {
-        next.push(node_hash(&pair[0], &pair[1]));
+    let (pairs, remainder) = level.as_chunks::<2>();
+    for [left, right] in pairs {
+        next.push(node_hash(left, right));
     }
     // An odd node is carried up unchanged. Hashing it with itself instead would
     // make a range of three records produce the same root as a range of four
     // whose last entry repeats, so two different logs could agree.
-    if let [odd] = pairs.remainder() {
+    if let [odd] = remainder {
         next.push(*odd);
     }
     next
