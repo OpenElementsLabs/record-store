@@ -1,7 +1,7 @@
 # The toolchain rust-toolchain.toml pins, so the image digest pins the compiler
 # and the build needs no toolchain download. Bump the two together, with the CI
 # pins: ART-TOOLCHAIN (tests/gates/toolchain_versions.py) fails when they differ.
-FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /src
 
 # The build context has no .git, so the commit is passed in; the binaries
