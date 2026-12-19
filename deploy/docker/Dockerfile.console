@@ -8,12 +8,12 @@
 # one that runs it. Its major version is the one CI tests the console with
 # (setup-node in .github/workflows/gates.yml); ART-TOOLCHAIN
 # (tests/gates/toolchain_versions.py) fails when the two differ.
-FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS deps
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS deps
 WORKDIR /app
 COPY console/package.json console/package-lock.json ./
 RUN npm ci --ignore-scripts
 
-FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS builder
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY console/ ./
@@ -22,7 +22,7 @@ COPY console/ ./
 # names the Node.js and npm versions that produced the bundle.
 RUN echo "node $(node --version), npm $(npm --version)" && npm run build
 
-FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS runtime
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS runtime
 WORKDIR /app
 RUN groupadd --system --gid 10002 console \
     && useradd --system --uid 10002 --gid console --home-dir /nonexistent --shell /usr/sbin/nologin console
