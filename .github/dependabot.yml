@@ -19,10 +19,17 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
+  # hyper-util 0.1.22 and 0.1.23 answer 400 to an HTTP/2 client whose connection
+  # preface arrives in two segments. Only those versions are skipped, so the next
+  # release is proposed, and the accept loop's tests in record-store-api decide
+  # whether it is fixed.
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: hyper-util
+        versions: ["0.1.22", "0.1.23"]
     groups:
       cargo-minor-patch:
         patterns: ["*"]
