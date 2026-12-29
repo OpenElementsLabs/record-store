@@ -70,7 +70,7 @@ redb = "5.0.1"
 # and prove the refusal names the release that converts it.
 redb-v2 = { package = "redb", version = "2.6.3" }
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls"] }
-quick-xml = { version = "0.42.0", features = ["serialize"] }
+quick-xml = { version = "0.43.0", features = ["serialize"] }
 reed-solomon-simd = "3.1.0"
 # Already present through rustls; used directly for Ed25519 signing and
 # verification so no advisory-carrying signature crate is needed.
