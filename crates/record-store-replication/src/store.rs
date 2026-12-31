@@ -430,8 +430,13 @@ impl DistributedObjectStore {
     async fn open_object(
         &self,
         metadata: ObjectMetadata,
-        range: Option<record_store_core::ByteRange>,
+        range: Option<record_store_core::RangeRequest>,
     ) -> Result<GetObjectResult, StorageError> {
+        // Resolved against the version being read, never against a size a
+        // caller looked up on its own.
+        let range = range
+            .map(|range| range.resolve(metadata.size))
+            .transpose()?;
         let read = open_replica(
             &self.context,
             metadata.id,

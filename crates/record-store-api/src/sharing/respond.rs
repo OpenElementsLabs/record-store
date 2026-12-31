@@ -128,15 +128,18 @@ pub(crate) fn apply_cors(
 }
 
 /// Builds a streaming byte response with the headers its content type earns.
+///
+/// `metadata` is the version the content checks ran against and decides how the
+/// bytes are labelled. Lengths come from the version that was opened, which a
+/// link following the current version may find to be a newer one.
 pub(crate) fn byte_response(
     result: ServiceGetResult,
     metadata: &ObjectMetadata,
     disposition: Disposition,
     ranges_allowed: bool,
 ) -> Response {
-    let length = result
-        .range
-        .map_or(metadata.size, |resolved| resolved.length);
+    let size = result.metadata.size;
+    let length = result.range.map_or(size, |resolved| resolved.length);
     let status = if result.range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
@@ -194,7 +197,7 @@ pub(crate) fn byte_response(
                 "bytes {}-{}/{}",
                 range.offset,
                 range.offset + range.length - 1,
-                metadata.size
+                size
             ),
         );
     }
@@ -205,7 +208,7 @@ pub(crate) fn byte_response(
 pub(crate) async fn open_stream(
     state: &AppState,
     target: &CapabilityTarget,
-    range: Option<record_store_core::ByteRange>,
+    range: Option<record_store_core::RangeRequest>,
     request_id: &RequestId,
 ) -> Result<ServiceGetResult, ApiError> {
     let objects = &state.services.objects;
@@ -260,7 +263,7 @@ pub(crate) async fn verify_signature(
     let Ok(range) = record_store_core::ByteRange::new(0, probe_length) else {
         return Ok(());
     };
-    let result = open_stream(state, target, Some(range), request_id).await?;
+    let result = open_stream(state, target, Some(range.into()), request_id).await?;
     let prefix = read_probe(result).await.map_err(|error| {
         error!(%error, request_id = %request_id, "content signature probe failed");
         ApiError::internal(request_id.clone())
@@ -301,4 +304,71 @@ pub(crate) async fn read_probe(
         }
     }
     Ok(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use record_store_core::{
+        BucketId, Checksum, DurabilityProfile, ETag, ObjectId, PayloadFormat, ResolvedByteRange,
+        Timestamp, VersionId,
+    };
+
+    use super::*;
+
+    fn version(size: u64) -> ObjectMetadata {
+        let now = Timestamp::now();
+        ObjectMetadata {
+            id: ObjectId::new(),
+            bucket_id: BucketId::new(),
+            key: ObjectKey::new("clip.bin").expect("key"),
+            version_id: VersionId::new(),
+            size,
+            checksum: Checksum::sha256([0; 32]),
+            payload_format: PayloadFormat::Plaintext,
+            durability: DurabilityProfile::Single,
+            etag: ETag::new("etag").expect("etag"),
+            content_type: None,
+            custom_metadata: Default::default(),
+            created_at: now,
+            modified_at: now,
+        }
+    }
+
+    fn header_of(response: &Response, name: header::HeaderName) -> &str {
+        response.headers()[name].to_str().expect("ASCII header")
+    }
+
+    /// A link that follows the current version can open a newer one than the
+    /// version it was checked against. The lengths have to be those of the bytes
+    /// being sent, or the client waits for bytes that never come.
+    #[test]
+    fn lengths_describe_the_version_that_was_opened() {
+        let checked = version(10);
+        for (range, length, content_range) in [
+            (None, "20", None),
+            (
+                Some(ResolvedByteRange {
+                    offset: 17,
+                    length: 3,
+                }),
+                "3",
+                Some("bytes 17-19/20"),
+            ),
+        ] {
+            let opened = ServiceGetResult {
+                metadata: version(20),
+                range,
+                body: Box::pin(futures_util::stream::empty()),
+            };
+            let response = byte_response(opened, &checked, Disposition::Attachment, true);
+            assert_eq!(header_of(&response, header::CONTENT_LENGTH), length);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .map(|value| value.to_str().expect("ASCII header")),
+                content_range
+            );
+        }
+    }
 }

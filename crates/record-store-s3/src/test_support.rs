@@ -16,14 +16,21 @@ use axum::{
 use http_body_util::BodyExt;
 use record_store_auth::{Authorizer, SigningCredentialProvider};
 use record_store_auth::{CredentialManager, SigningSecret};
-use record_store_core::{OrganizationId, Timestamp};
-use record_store_metadata::MetadataRepository;
+use record_store_core::{
+    BucketId, ObjectKey, ObjectMetadata, OrganizationId, Timestamp, UploadedPart, WriteOrigin,
+};
 use record_store_metadata::RedbMetadataRepository;
+use record_store_metadata::{DeleteObjectResult, MetadataRepository};
 use record_store_service::{ObjectLockLimits, ServiceLimits, Services};
-use record_store_storage::LocalFilesystemStore;
-use record_store_storage::ObjectStore;
+use record_store_storage::{
+    CompleteMultipartRequest, DeleteObjectRequest, DeleteObjectVersionRequest, GetObjectRequest,
+    GetObjectResult, GetObjectVersionRequest, HeadObjectRequest, LocalFilesystemStore, ObjectStore,
+    PutMultipartPartRequest, PutObjectRequest, PutObjectResult, StorageError, StorageInspection,
+    StorageRepairRequest, StorageRepairResult, StorageStatus, VerifyObjectRequest, upload_stream,
+};
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::sigv4::{aws_encode, calculate_signature, canonical_request};
@@ -49,7 +56,22 @@ pub(crate) async fn test_router_with_audit(
     (directory, router(state.with_audit(audit)), credentials)
 }
 
+/// Builds the S3 surface over a store the test wraps, to act between two calls
+/// a handler makes to it.
+pub(crate) async fn test_router_with_storage(
+    wrap: impl FnOnce(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
+) -> (TempDir, Router) {
+    let (directory, state, _credentials) = test_state_with_storage(wrap).await;
+    (directory, router(state))
+}
+
 async fn test_state() -> (TempDir, S3State, Arc<CredentialManager>) {
+    test_state_with_storage(|storage| storage).await
+}
+
+async fn test_state_with_storage(
+    wrap: impl FnOnce(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
+) -> (TempDir, S3State, Arc<CredentialManager>) {
     let directory = tempdir().expect("temporary directory");
     let audit: Arc<dyn record_store_audit::AuditRepository> = Arc::new(
         record_store_audit::RedbAuditRepository::open(directory.path().join("audit.redb"))
@@ -71,7 +93,7 @@ async fn test_state() -> (TempDir, S3State, Arc<CredentialManager>) {
         .await
         .expect("filesystem store"),
     );
-    let storage: Arc<dyn ObjectStore> = storage_impl;
+    let storage = wrap(storage_impl);
     let services = Services::new_with_audit(
         storage,
         metadata,
@@ -378,4 +400,134 @@ pub(crate) fn response_header(response: &Response, name: &str) -> Option<String>
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
+}
+
+/// A store that overwrites the key being read immediately before opening it.
+///
+/// That is the moment an overwrite does the most harm: after anything the
+/// handler looked up about the object, and before the bytes are chosen. Doing it
+/// inside the read makes the interleaving certain instead of likely.
+pub(crate) struct OverwriteBeforeRead {
+    inner: Arc<dyn ObjectStore>,
+    replacement: std::sync::Mutex<Option<&'static [u8]>>,
+}
+
+impl OverwriteBeforeRead {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            replacement: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Makes the next read find this body written just before it.
+    pub(crate) fn arm(&self, body: &'static [u8]) {
+        *self.replacement.lock().expect("replacement") = Some(body);
+    }
+
+    async fn overwrite(&self, bucket_id: BucketId, key: &ObjectKey) {
+        let Some(body) = self.replacement.lock().expect("replacement").take() else {
+            return;
+        };
+        self.inner
+            .put(PutObjectRequest {
+                bucket_id,
+                key: key.clone(),
+                content_type: None,
+                custom_metadata: Default::default(),
+                expected_checksum: None,
+                object_id: None,
+                protocol_etag: None,
+                object_lock: None,
+                origin: WriteOrigin::Direct,
+                body: upload_stream(futures_util::stream::once(async move {
+                    Ok(bytes::Bytes::from_static(body))
+                })),
+            })
+            .await
+            .expect("overwrite");
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for OverwriteBeforeRead {
+    async fn get(&self, request: GetObjectRequest) -> Result<GetObjectResult, StorageError> {
+        self.overwrite(request.bucket_id, &request.key).await;
+        self.inner.get(request).await
+    }
+
+    async fn get_version(
+        &self,
+        request: GetObjectVersionRequest,
+    ) -> Result<GetObjectResult, StorageError> {
+        self.overwrite(request.bucket_id, &request.key).await;
+        self.inner.get_version(request).await
+    }
+
+    async fn put(&self, request: PutObjectRequest) -> Result<PutObjectResult, StorageError> {
+        self.inner.put(request).await
+    }
+
+    async fn put_multipart_part(
+        &self,
+        request: PutMultipartPartRequest,
+    ) -> Result<UploadedPart, StorageError> {
+        self.inner.put_multipart_part(request).await
+    }
+
+    async fn complete_multipart(
+        &self,
+        request: CompleteMultipartRequest,
+    ) -> Result<PutObjectResult, StorageError> {
+        self.inner.complete_multipart(request).await
+    }
+
+    async fn head(&self, request: HeadObjectRequest) -> Result<ObjectMetadata, StorageError> {
+        self.inner.head(request).await
+    }
+
+    async fn delete(
+        &self,
+        request: DeleteObjectRequest,
+    ) -> Result<DeleteObjectResult, StorageError> {
+        self.inner.delete(request).await
+    }
+
+    async fn delete_version(
+        &self,
+        request: DeleteObjectVersionRequest,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_version(request).await
+    }
+
+    async fn verify(&self, request: VerifyObjectRequest) -> Result<ObjectMetadata, StorageError> {
+        self.inner.verify(request).await
+    }
+
+    async fn status(&self) -> Result<StorageStatus, StorageError> {
+        self.inner.status().await
+    }
+
+    async fn check_ready(&self) -> Result<(), StorageError> {
+        self.inner.check_ready().await
+    }
+
+    async fn inspect(&self, maximum_entries: usize) -> Result<StorageInspection, StorageError> {
+        self.inner.inspect(maximum_entries).await
+    }
+
+    async fn repair(
+        &self,
+        request: StorageRepairRequest,
+    ) -> Result<StorageRepairResult, StorageError> {
+        self.inner.repair(request).await
+    }
+
+    async fn cleanup_pending(
+        &self,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<usize, StorageError> {
+        self.inner.cleanup_pending(limit, cancellation).await
+    }
 }

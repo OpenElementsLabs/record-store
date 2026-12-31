@@ -52,8 +52,9 @@ pub fn decode_component(value: &str) -> Option<String> {
 /// Parses a `Range` header against an object of `size` bytes. Returns the
 /// accepted offset and length.
 pub fn range_offset_and_length(value: &str, size: u64) -> Option<(u64, u64)> {
-    parse_range(value, size)
+    parse_range(value)
         .ok()
+        .and_then(|range| range.resolve(size).ok())
         .map(|range| (range.offset(), range.length()))
 }
 

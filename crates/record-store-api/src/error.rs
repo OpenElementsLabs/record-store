@@ -158,6 +158,9 @@ pub(crate) fn service_to_api_error(error: ServiceError, request_id: RequestId) -
             "Multipart upload was not found",
             request_id,
         ),
+        ServiceError::RangeNotSatisfiable => {
+            ApiError::bad_request(request_id, "INVALID_RANGE", "Range is invalid")
+        }
         ServiceError::QuotaExceeded => ApiError::new(
             StatusCode::INSUFFICIENT_STORAGE,
             "QUOTA_EXCEEDED",
