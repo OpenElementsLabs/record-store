@@ -225,6 +225,10 @@ impl TemporaryFileGuard {
         Self { path, active: true }
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.active = false;
     }

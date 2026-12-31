@@ -15,6 +15,7 @@ mod layout;
 mod local_store;
 mod maintenance;
 mod object_store;
+mod publish;
 mod replica;
 mod types;
 

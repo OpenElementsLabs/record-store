@@ -37,7 +37,7 @@ use crate::layout::{ObjectEncryption, PublicationRecord, StorageLayout};
 use crate::maintenance::filesystem;
 use crate::maintenance::{
     TemporaryFileGuard, cleanup_file, initialize_storage_format, inspect_consistency,
-    is_recognized_upload_name, sync_directory, write_publication_record,
+    is_recognized_upload_name,
 };
 use crate::*;
 
@@ -48,6 +48,8 @@ pub struct LocalFilesystemStore {
     pub(crate) metadata: Arc<dyn MetadataRepository>,
     pub(crate) key_locks: KeyLockRegistry,
     pub(crate) encryption: Option<ObjectEncryption>,
+    #[cfg(test)]
+    pub(crate) publication_faults: crate::test_support::PublicationFaults,
 }
 
 impl LocalFilesystemStore {
@@ -89,6 +91,8 @@ impl LocalFilesystemStore {
             metadata,
             key_locks: Arc::new(Mutex::new(HashMap::new())),
             encryption,
+            #[cfg(test)]
+            publication_faults: Default::default(),
         };
         store.discard_staged_transfers().await?;
         Ok(store)
@@ -134,6 +138,8 @@ impl LocalFilesystemStore {
             metadata,
             key_locks: Arc::new(Mutex::new(HashMap::new())),
             encryption,
+            #[cfg(test)]
+            publication_faults: Default::default(),
         };
         store.recover_publications().await?;
         store.metadata.recover_multipart_completions().await?;
@@ -492,7 +498,7 @@ impl ObjectStore for LocalFilesystemStore {
         let object_id = request.object_id.unwrap_or_default();
         let key_lock = self.key_lock(request.bucket_id, &request.key)?;
         let temporary_path = self.layout.temporary_path(object_id);
-        let mut temporary_cleanup = TemporaryFileGuard::new(temporary_path.clone());
+        let staged = TemporaryFileGuard::new(temporary_path.clone());
         let mut temporary_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -524,36 +530,16 @@ impl ObjectStore for LocalFilesystemStore {
             });
         }
 
-        let publication_path = self.layout.publication_path(object_id);
-        let publication_record = PublicationRecord {
-            object_id,
-            bucket_id: Some(request.bucket_id),
-            key: Some(request.key.clone()),
-        };
-        let mut publication_cleanup = TemporaryFileGuard::new(publication_path.clone());
-        write_publication_record(&publication_path, &publication_record).await?;
-
-        let payload_path = self.layout.payload_path(object_id);
-        let payload_parent = payload_path
-            .parent()
-            .ok_or_else(|| StorageError::Filesystem {
-                operation: "resolve payload parent",
-                source: io::Error::other("payload path has no parent"),
-            })?;
-        if let Err(source) = fs::create_dir_all(payload_parent).await {
-            return Err(filesystem("create payload shard", source));
-        }
-        if let Err(source) = fs::rename(&temporary_path, &payload_path).await {
-            return Err(filesystem("publish payload", source));
-        }
-        temporary_cleanup.disarm();
-        publication_cleanup.disarm();
-        if let Err(error) = sync_directory(payload_parent.to_path_buf()).await {
-            if cleanup_file(&payload_path).await {
-                cleanup_file(&publication_path).await;
-            }
-            return Err(error);
-        }
+        let published = self
+            .publish_payload(
+                staged,
+                PublicationRecord {
+                    object_id,
+                    bucket_id: Some(request.bucket_id),
+                    key: Some(request.key.clone()),
+                },
+            )
+            .await?;
 
         let now = Timestamp::now();
         let metadata = ObjectMetadata {
@@ -580,15 +566,11 @@ impl ObjectStore for LocalFilesystemStore {
         {
             Ok(commit) => commit,
             Err(error) => {
-                if cleanup_file(&payload_path).await {
-                    cleanup_file(&publication_path).await;
-                }
+                self.abandon_payload(published, &error).await;
                 return Err(StorageError::Metadata(error));
             }
         };
-        if !cleanup_file(&publication_path).await {
-            warn!(object_id = %object_id, "committed object publication record remains for startup recovery");
-        }
+        self.confirm_payload(published).await;
         for previous in commit.cleanup {
             self.remove_queued_payload(&previous).await;
         }
@@ -612,7 +594,7 @@ impl ObjectStore for LocalFilesystemStore {
         }
         let object_id = ObjectId::new();
         let temporary_path = self.layout.temporary_path(object_id);
-        let mut cleanup = TemporaryFileGuard::new(temporary_path.clone());
+        let staged = TemporaryFileGuard::new(temporary_path.clone());
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -639,21 +621,16 @@ impl ObjectStore for LocalFilesystemStore {
             });
         }
         let etag = written.etag;
-        let payload_path = self.layout.payload_path(object_id);
-        let parent = payload_path.parent().ok_or_else(|| {
-            filesystem(
-                "resolve multipart payload parent",
-                io::Error::other("missing parent"),
+        let published = self
+            .publish_payload(
+                staged,
+                PublicationRecord {
+                    object_id,
+                    bucket_id: Some(upload.bucket_id),
+                    key: Some(upload.key),
+                },
             )
-        })?;
-        fs::create_dir_all(parent)
-            .await
-            .map_err(|source| filesystem("create multipart payload shard", source))?;
-        fs::rename(&temporary_path, &payload_path)
-            .await
-            .map_err(|source| filesystem("publish multipart part", source))?;
-        cleanup.disarm();
-        sync_directory(parent.to_path_buf()).await?;
+            .await?;
         let part = UploadedPart {
             upload_id: request.upload_id,
             number: request.number,
@@ -666,12 +643,13 @@ impl ObjectStore for LocalFilesystemStore {
         };
         match self.metadata.put_multipart_part(&part).await {
             Ok(previous) => {
+                self.confirm_payload(published).await;
                 if let Some(previous) = previous {
                     self.remove_queued_payload_id(previous.object_id).await;
                 }
             }
             Err(error) => {
-                cleanup_file(&payload_path).await;
+                self.abandon_payload(published, &error).await;
                 return Err(StorageError::Metadata(error));
             }
         }

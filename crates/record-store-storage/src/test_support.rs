@@ -1,6 +1,10 @@
 //! Shared fixtures for object-store tests.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+};
 
 use record_store_core::{
     Bucket, BucketId, BucketName, BucketQuota, ObjectKey, OrganizationId, Timestamp,
@@ -8,8 +12,75 @@ use record_store_core::{
 };
 use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
-use crate::{LocalFilesystemStore, ObjectStore, PutObjectRequest, upload_stream};
+use crate::maintenance::filesystem;
+use crate::publish::PublicationStep;
+use crate::{LocalFilesystemStore, ObjectStore, PutObjectRequest, StorageError, upload_stream};
+
+/// Stops or fails a store's next publication at a chosen step.
+///
+/// Every fault acts once, so a retry or a later write goes through.
+#[derive(Clone, Default)]
+pub(crate) struct PublicationFaults(Arc<Mutex<HashMap<PublicationStep, Fault>>>);
+
+enum Fault {
+    Fail,
+    Pause(Pause),
+}
+
+/// A publication held at one step until the test lets it go on.
+#[derive(Clone, Default)]
+pub(crate) struct Pause {
+    reached: Arc<Notify>,
+    released: Arc<Notify>,
+}
+
+impl Pause {
+    /// Waits until the publication has arrived at the step.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the publication continue.
+    pub(crate) fn release(&self) {
+        self.released.notify_one();
+    }
+}
+
+impl PublicationFaults {
+    /// Makes the next publication to reach `step` fail there.
+    pub(crate) fn fail(&self, step: PublicationStep) {
+        self.set(step, Fault::Fail);
+    }
+
+    /// Holds the next publication to reach `step`.
+    pub(crate) fn pause(&self, step: PublicationStep) -> Pause {
+        let pause = Pause::default();
+        self.set(step, Fault::Pause(pause.clone()));
+        pause
+    }
+
+    fn set(&self, step: PublicationStep, fault: Fault) {
+        self.0.lock().expect("faults").insert(step, fault);
+    }
+
+    pub(crate) async fn reach(&self, step: PublicationStep) -> Result<(), StorageError> {
+        let fault = self.0.lock().expect("faults").remove(&step);
+        match fault {
+            None => Ok(()),
+            Some(Fault::Fail) => Err(filesystem(
+                "injected publication fault",
+                io::Error::other(format!("{step:?}")),
+            )),
+            Some(Fault::Pause(pause)) => {
+                pause.reached.notify_one();
+                pause.released.notified().await;
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Opens a plaintext store over a throwaway directory and registers one bucket.
 pub(crate) async fn store() -> (TempDir, LocalFilesystemStore, Bucket) {
