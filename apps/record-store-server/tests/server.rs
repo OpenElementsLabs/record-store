@@ -1,8 +1,36 @@
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use record_store_config::{Config, DeploymentMode, SecretValue};
 use tempfile::tempdir;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+
+/// Picks a loopback address for a node's internal RPC listener.
+///
+/// A node binds its RPC address itself, and a restarted node binds the same one
+/// again, so the port has to stay free while nothing holds it. A port the kernel
+/// handed out for `127.0.0.1:0` does not: once released, any test running in
+/// parallel can be given it. These ports come from below the ephemeral range,
+/// where the kernel never assigns one by itself, and each is handed out once.
+fn reserve_rpc_address() -> SocketAddr {
+    const FIRST_PORT: u32 = 20_000;
+    const PORTS: u32 = 10_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    // Test binaries that run at the same time start at different ports.
+    let start = std::process::id() % PORTS;
+    (0..PORTS)
+        .find_map(|_| {
+            let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS;
+            let port = u16::try_from(FIRST_PORT + offset).expect("a valid port");
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            std::net::TcpListener::bind(address).ok().map(|_| address)
+        })
+        .expect("a free internal RPC port")
+}
 
 #[tokio::test]
 async fn starts_serves_operational_routes_and_shuts_down() {
@@ -233,10 +261,8 @@ async fn cluster_mode_bootstraps_persistent_identity_and_exposes_status() {
     let mut config = Config::default();
     config.server.mode = DeploymentMode::Cluster;
     config.server.unsupported_cluster_mode = true;
-    let rpc_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve RPC address");
-    config.server.rpc_bind = rpc_probe.local_addr().expect("RPC address");
+    config.server.rpc_bind = reserve_rpc_address();
     config.server.rpc_advertise = Some(config.server.rpc_bind.to_string());
-    drop(rpc_probe);
     config.server.shutdown_grace_period_seconds = 2;
     config.cluster.replication_factor = 1;
     config.storage.data_directory = directory.path().join("cluster-data");
@@ -326,9 +352,7 @@ async fn cluster_mode_bootstraps_persistent_identity_and_exposes_status() {
 #[tokio::test]
 async fn a_token_joined_node_enters_the_consensus_group() {
     let directory = tempdir().expect("temporary directory");
-    let first_rpc = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve first RPC");
-    let first_rpc_address = first_rpc.local_addr().expect("first RPC address");
-    drop(first_rpc);
+    let first_rpc_address = reserve_rpc_address();
     let mut first = Config::default();
     first.server.mode = DeploymentMode::Cluster;
     first.server.unsupported_cluster_mode = true;
@@ -375,9 +399,7 @@ async fn a_token_joined_node_enters_the_consensus_group() {
         .expect("join token JSON");
     let token = issued["token"].as_str().expect("join token");
 
-    let second_rpc = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve second RPC");
-    let second_rpc_address = second_rpc.local_addr().expect("second RPC address");
-    drop(second_rpc);
+    let second_rpc_address = reserve_rpc_address();
     let mut second = first.clone();
     second.server.rpc_bind = second_rpc_address;
     second.server.rpc_advertise = Some(second_rpc_address.to_string());
@@ -432,11 +454,7 @@ async fn a_token_joined_node_enters_the_consensus_group() {
 async fn only_the_leader_runs_lifecycle_scans() {
     const TOKEN: &str = "test-system-management-token-32-bytes-long";
     let directory = tempdir().expect("temporary directory");
-    let reserve = || {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve RPC");
-        probe.local_addr().expect("RPC address")
-    };
-    let first_rpc = reserve();
+    let first_rpc = reserve_rpc_address();
     let mut first = Config::default();
     first.server.mode = DeploymentMode::Cluster;
     first.server.unsupported_cluster_mode = true;
@@ -469,7 +487,7 @@ async fn only_the_leader_runs_lifecycle_scans() {
         .json::<serde_json::Value>()
         .await
         .expect("join token JSON");
-    let second_rpc = reserve();
+    let second_rpc = reserve_rpc_address();
     let mut second = first.clone();
     second.server.rpc_bind = second_rpc;
     second.server.rpc_advertise = Some(second_rpc.to_string());

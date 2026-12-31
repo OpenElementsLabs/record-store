@@ -1182,7 +1182,12 @@ pub enum ClusterStartupError {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, io, net::SocketAddr};
+    use std::{
+        collections::BTreeMap,
+        io,
+        net::SocketAddr,
+        sync::atomic::{AtomicU32, Ordering},
+    };
 
     use bytes::Bytes;
     use futures_util::{TryStreamExt, stream};
@@ -1287,10 +1292,28 @@ mod tests {
         assert_eq!(hdd.configured_weight, PlacementWeight::default());
     }
 
+    /// Picks a loopback address for a node's internal RPC listener.
+    ///
+    /// A node binds its RPC address itself, and a restarted node binds the same one
+    /// again, so the port has to stay free while nothing holds it. A port the kernel
+    /// handed out for `127.0.0.1:0` does not: once released, any test running in
+    /// parallel can be given it. These ports come from below the ephemeral range,
+    /// where the kernel never assigns one by itself, and each is handed out once.
     fn reserve_rpc_address() -> SocketAddr {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve an internal RPC address");
-        listener.local_addr().expect("reserved RPC address")
+        const FIRST_PORT: u32 = 20_000;
+        const PORTS: u32 = 10_000;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+
+        // Test binaries that run at the same time start at different ports.
+        let start = std::process::id() % PORTS;
+        (0..PORTS)
+            .find_map(|_| {
+                let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS;
+                let port = u16::try_from(FIRST_PORT + offset).expect("a valid port");
+                let address = SocketAddr::from(([127, 0, 0, 1], port));
+                std::net::TcpListener::bind(address).ok().map(|_| address)
+            })
+            .expect("a free internal RPC port")
     }
 
     fn node_config(data_directory: PathBuf, rpc: SocketAddr, rack: &str) -> Config {
