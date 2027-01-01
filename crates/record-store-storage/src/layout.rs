@@ -61,10 +61,10 @@ impl StorageLayout {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PublicationRecord {
     pub(crate) object_id: ObjectId,
-    /// Present for object commits, absent for replica transfers.
+    /// Present for objects and multipart parts, absent for replica transfers.
     #[serde(default)]
     pub(crate) bucket_id: Option<BucketId>,
-    /// Present for object commits, absent for replica transfers.
+    /// Present for objects and multipart parts, absent for replica transfers.
     #[serde(default)]
     pub(crate) key: Option<ObjectKey>,
 }

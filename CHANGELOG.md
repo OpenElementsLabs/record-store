@@ -68,6 +68,18 @@ publishes, so keep it factual and written for the people upgrading.
 
 ### Fixed
 
+- **A failed multipart part upload no longer leaves its file on disk.** A disk
+  error, crash or cancelled request after the part was moved into place could leave
+  a file that nothing would ever remove. Parts now get the same recovery record as
+  ordinary uploads: a failed part is removed at once where possible, and otherwise
+  at the next start. Files already left behind by earlier versions are found by
+  `record-store storage repair`.
+
+- **An upload whose commit fails in the metadata database keeps its file until the
+  next start.** Such a failure does not say whether the change was saved, and the
+  file used to be removed regardless. Start-up recovery now checks the catalog and
+  removes the file only if nothing refers to it.
+
 - **A range read always returns bytes of the version it describes.** The range was
   worked out from the object's size before the object was opened, so an overwrite
   in between could return a slice of the new object at positions that belonged to
