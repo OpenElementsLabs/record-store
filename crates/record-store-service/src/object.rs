@@ -78,7 +78,7 @@ impl ObjectService {
         &self,
         bucket_name: &BucketName,
         key: ObjectKey,
-        range: Option<record_store_core::ByteRange>,
+        range: Option<record_store_core::RangeRequest>,
     ) -> Result<ServiceGetResult, ServiceError> {
         self.metrics.requests.fetch_add(1, Ordering::Relaxed);
         let permit = self.acquire().await?;
@@ -119,7 +119,7 @@ impl ObjectService {
         bucket_name: &BucketName,
         key: ObjectKey,
         version_id: VersionId,
-        range: Option<record_store_core::ByteRange>,
+        range: Option<record_store_core::RangeRequest>,
     ) -> Result<ServiceGetResult, ServiceError> {
         self.metrics.requests.fetch_add(1, Ordering::Relaxed);
         let permit = self.acquire().await?;
@@ -160,21 +160,33 @@ impl ObjectService {
         &self,
         bucket_name: &BucketName,
         key: ObjectKey,
-        range: Option<record_store_core::ByteRange>,
+        range: Option<record_store_core::RangeRequest>,
     ) -> Result<ServiceGetResult, ServiceError> {
         let bucket = self.resolve_bucket(bucket_name).await?;
-        let record = self
-            .metadata
-            .get_null_version(bucket.id, &key)
-            .await?
-            .ok_or(ServiceError::ObjectNotFound)?;
-        match record {
-            ObjectVersionRecord::Object { metadata, .. } => {
-                self.get_version(bucket_name, key, metadata.version_id, range)
-                    .await
-            }
-            ObjectVersionRecord::DeleteMarker { marker, .. } => {
-                Err(ServiceError::DeleteMarker(marker.version_id))
+        let mut missing = None;
+        loop {
+            let record = self
+                .metadata
+                .get_null_version(bucket.id, &key)
+                .await?
+                .ok_or(ServiceError::ObjectNotFound)?;
+            let version_id = match record {
+                ObjectVersionRecord::Object { metadata, .. } => metadata.version_id,
+                ObjectVersionRecord::DeleteMarker { marker, .. } => {
+                    return Err(ServiceError::DeleteMarker(marker.version_id));
+                }
+            };
+            match self
+                .get_version(bucket_name, key.clone(), version_id, range)
+                .await
+            {
+                // An overwrite replaces the null version, so the one looked up
+                // may be gone by the time it is opened. The key still has a null
+                // version then, and that is the one to read.
+                Err(ServiceError::ObjectNotFound) if missing != Some(version_id) => {
+                    missing = Some(version_id);
+                }
+                result => return result,
             }
         }
     }

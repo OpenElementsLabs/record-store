@@ -44,6 +44,7 @@ http-body-util.workspace = true
 record-store-metadata = { path = "../record-store-metadata" }
 proptest.workspace = true
 tempfile.workspace = true
+tokio-util.workspace = true
 tower.workspace = true
 
 [lints]

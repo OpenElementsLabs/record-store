@@ -186,11 +186,12 @@ pub(crate) struct PreviewQuery {
     pub(crate) version_id: Option<VersionId>,
 }
 
+/// Reads a `Range` header, leaving it to the read to decide which bytes of the
+/// version it opens the range selects.
 pub(crate) fn parse_preview_range(
     headers: &header::HeaderMap,
-    size: u64,
     request_id: &RequestId,
-) -> Result<Option<record_store_core::ByteRange>, ApiError> {
+) -> Result<Option<record_store_core::RangeRequest>, ApiError> {
     let Some(value) = headers.get(header::RANGE) else {
         return Ok(None);
     };
@@ -201,56 +202,16 @@ pub(crate) fn parse_preview_range(
             "Range must be an ASCII byte range",
         )
     })?;
-    let Some(value) = value.strip_prefix("bytes=") else {
-        return Err(ApiError::bad_request(
-            request_id.clone(),
-            "INVALID_RANGE",
-            "Only byte ranges are supported",
-        ));
-    };
-    if value.contains(',') {
-        return Err(ApiError::bad_request(
-            request_id.clone(),
-            "INVALID_RANGE",
-            "Only one byte range is supported",
-        ));
-    }
-    let (start, end) = value.split_once('-').ok_or_else(|| {
-        ApiError::bad_request(
-            request_id.clone(),
-            "INVALID_RANGE",
-            "Range must use bytes=start-end syntax",
-        )
-    })?;
-    let (offset, length) = if start.is_empty() {
-        let suffix = end.parse::<u64>().map_err(|_| {
-            ApiError::bad_request(request_id.clone(), "INVALID_RANGE", "Range is invalid")
-        })?;
-        (size.saturating_sub(suffix), suffix.min(size))
-    } else {
-        let offset = start.parse::<u64>().map_err(|_| {
-            ApiError::bad_request(request_id.clone(), "INVALID_RANGE", "Range is invalid")
-        })?;
-        let end = if end.is_empty() {
-            size
-        } else {
-            end.parse::<u64>()
-                .map_err(|_| {
-                    ApiError::bad_request(request_id.clone(), "INVALID_RANGE", "Range is invalid")
-                })?
-                .checked_add(1)
-                .ok_or_else(|| {
-                    ApiError::bad_request(request_id.clone(), "INVALID_RANGE", "Range is invalid")
-                })?
-        };
-        (
-            offset,
-            end.saturating_sub(offset).min(size.saturating_sub(offset)),
-        )
-    };
-    record_store_core::ByteRange::new(offset, length)
+    record_store_core::RangeRequest::parse_header(value)
         .map(Some)
-        .map_err(|_| ApiError::bad_request(request_id.clone(), "INVALID_RANGE", "Range is invalid"))
+        .map_err(|error| {
+            ApiError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "INVALID_RANGE",
+                error.to_string(),
+                request_id.clone(),
+            )
+        })
 }
 
 /// One version-history entry.

@@ -223,7 +223,7 @@ pub(crate) async fn preview_bucket_object(
     .await
     .inspect_err(|_| state.sharing_metrics.preview_failure())?;
 
-    let range = parse_preview_range(&headers, metadata.size, &request_id)?;
+    let range = parse_preview_range(&headers, &request_id)?;
     let result = match query.version_id {
         Some(version_id) => {
             state
@@ -322,14 +322,14 @@ pub(crate) async fn verify_preview_signature(
             state
                 .services
                 .objects
-                .get_version(bucket, key.clone(), version_id, Some(range))
+                .get_version(bucket, key.clone(), version_id, Some(range.into()))
                 .await
         }
         None => {
             state
                 .services
                 .objects
-                .get(bucket, key.clone(), Some(range))
+                .get(bucket, key.clone(), Some(range.into()))
                 .await
         }
     }

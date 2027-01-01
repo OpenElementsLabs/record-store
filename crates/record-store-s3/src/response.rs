@@ -12,7 +12,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::TryStreamExt;
 use record_store_core::{
-    BucketName, ByteRange, ObjectKey, ObjectLockState, ObjectMetadata, Retention, Timestamp,
+    BucketName, ObjectKey, ObjectLockState, ObjectMetadata, RangeRequest, Retention, Timestamp,
     VersionId,
 };
 use record_store_service::ServiceGetResult;
@@ -353,53 +353,12 @@ pub(crate) fn apply_object_lock_headers(response: &mut Response, state: &ObjectL
     }
 }
 
-pub(crate) fn parse_range(value: &str, size: u64) -> Result<ByteRange, S3ErrorKind> {
-    let range = value
-        .strip_prefix("bytes=")
-        .ok_or(S3ErrorKind::InvalidRange)?;
-    if range.contains(',') {
-        return Err(S3ErrorKind::InvalidRange);
-    }
-    let (start, end) = range.split_once('-').ok_or(S3ErrorKind::InvalidRange)?;
-    if start.is_empty() {
-        let suffix: u64 = end.parse().map_err(|_| S3ErrorKind::InvalidRange)?;
-        if suffix == 0 || size == 0 {
-            return Err(S3ErrorKind::InvalidRange);
-        }
-        let length = suffix.min(size);
-        return ByteRange::new(size - length, length).map_err(|_| S3ErrorKind::InvalidRange);
-    }
-    let start: u64 = start.parse().map_err(|_| S3ErrorKind::InvalidRange)?;
-    // A start at or past the end is unsatisfiable. Catching it here is what
-    // turns it into a 416 for the client; left to the storage layer it arrives
-    // as an internal error, which tells a client to retry something that can
-    // never succeed.
-    if start >= size {
-        return Err(S3ErrorKind::InvalidRange);
-    }
-    let length = if end.is_empty() {
-        size.checked_sub(start).ok_or(S3ErrorKind::InvalidRange)?
-    } else {
-        let end: u64 = end.parse().map_err(|_| S3ErrorKind::InvalidRange)?;
-        if end < start {
-            return Err(S3ErrorKind::InvalidRange);
-        }
-        let requested = end
-            .checked_sub(start)
-            .and_then(|value| value.checked_add(1))
-            .ok_or(S3ErrorKind::InvalidRange)?;
-        // RFC 7233: a last-byte-pos at or past the end of the representation
-        // means "to the end", not an error. The suffix branch above already
-        // clamps; without the same clamp here, `bytes=0-<huge>` returned a
-        // length reaching past EOF and stayed correct only because every
-        // caller happens to pass it through `ByteRange::resolve`, which
-        // truncates. Clamping at the source makes the returned range valid on
-        // its own rather than by the grace of a later call. `start < size` is
-        // established above, so the subtraction cannot wrap and the clamped
-        // length cannot reach zero.
-        requested.min(size - start)
-    };
-    ByteRange::new(start, length).map_err(|_| S3ErrorKind::InvalidRange)
+/// Reads a `Range` header without deciding which bytes it selects.
+///
+/// Every refusal is `InvalidRange`, whether the header is malformed or, later,
+/// selects nothing of the version the storage layer opens.
+pub(crate) fn parse_range(value: &str) -> Result<RangeRequest, S3ErrorKind> {
+    RangeRequest::parse_header(value).map_err(|_| S3ErrorKind::InvalidRange)
 }
 
 pub(crate) fn bucket_name(value: &str, request_id: &S3RequestId) -> Result<BucketName, S3Error> {
