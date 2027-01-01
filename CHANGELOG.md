@@ -80,6 +80,15 @@ publishes, so keep it factual and written for the people upgrading.
   file used to be removed regardless. Start-up recovery now checks the catalog and
   removes the file only if nothing refers to it.
 
+- **A range read always returns bytes of the version it describes.** The range was
+  worked out from the object's size before the object was opened, so an overwrite
+  in between could return a slice of the new object at positions that belonged to
+  the old one. The range is now resolved against the version that is opened, and
+  `Content-Range` and `Content-Length` come from that same version. This covers S3
+  reads, including `versionId` and the null version, console previews, share links
+  and embeds. A range read of the null version no longer fails when an overwrite
+  replaces that version mid-request.
+
 - **Shutdown finishes within `server.shutdown_grace_period_seconds`.** The setting
   used to bound only HTTP draining, so a batch of slow webhook deliveries could keep
   the process running until the service manager killed it. It now covers the whole

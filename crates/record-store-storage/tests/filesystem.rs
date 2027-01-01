@@ -127,7 +127,7 @@ async fn streams_put_get_range_head_and_delete() {
         .get(GetObjectRequest {
             bucket_id: bucket.id,
             key: ObjectKey::new("large/object.bin").expect("key"),
-            range: Some(ByteRange::new(9, 7).expect("range")),
+            range: Some(ByteRange::new(9, 7).expect("range").into()),
         })
         .await
         .expect("get range");
@@ -632,7 +632,7 @@ async fn envelope_encryption_streams_ranges_survives_restart_and_detects_tamperi
         .get(GetObjectRequest {
             bucket_id: bucket.id,
             key: committed.metadata.key.clone(),
-            range: Some(ByteRange::new(65_500, 4_000).expect("range")),
+            range: Some(ByteRange::new(65_500, 4_000).expect("range").into()),
         })
         .await
         .expect("encrypted range");
@@ -915,7 +915,7 @@ async fn a_ranged_read_of_a_truncated_payload_is_refused() {
             .get(GetObjectRequest {
                 bucket_id: bucket.id,
                 key: ObjectKey::new("video.bin").expect("key"),
-                range: Some(ByteRange::new(1, 2).expect("range")),
+                range: Some(ByteRange::new(1, 2).expect("range").into()),
             })
             .await,
         Err(StorageError::IntegrityMismatch)
@@ -1113,7 +1113,7 @@ async fn an_encrypted_payload_detects_an_edit_on_whole_and_ranged_reads() {
         .get(GetObjectRequest {
             bucket_id: bucket.id,
             key: ObjectKey::new("secret.bin").expect("key"),
-            range: Some(ByteRange::new(2, 3).expect("range")),
+            range: Some(ByteRange::new(2, 3).expect("range").into()),
         })
         .await
         .expect("open range");

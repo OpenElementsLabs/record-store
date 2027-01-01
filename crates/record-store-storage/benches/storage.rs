@@ -161,7 +161,7 @@ fn storage_benchmarks(criterion: &mut Criterion) {
                 .get(GetObjectRequest {
                     bucket_id: fixture.bucket_id,
                     key: ObjectKey::new("read-fixture").expect("object key"),
-                    range: Some(ByteRange::new(256 * 1024, 64 * 1024).expect("range")),
+                    range: Some(ByteRange::new(256 * 1024, 64 * 1024).expect("range").into()),
                 })
                 .await
                 .expect("open range stream");

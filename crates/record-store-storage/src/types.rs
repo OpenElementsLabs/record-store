@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, io, pin::Pin};
 use bytes::Bytes;
 use futures_core::Stream;
 use record_store_core::{
-    BucketId, ByteRange, Checksum, ETag, MultipartUpload, ObjectId, ObjectKey, ObjectLockState,
-    ObjectMetadata, PartNumber, ResolvedByteRange, UploadId, UploadedPart, VersionId, WriteOrigin,
+    BucketId, Checksum, ETag, MultipartUpload, ObjectId, ObjectKey, ObjectLockState,
+    ObjectMetadata, PartNumber, RangeRequest, ResolvedByteRange, UploadId, UploadedPart, VersionId,
+    WriteOrigin,
 };
 use record_store_metadata::LockRelease;
 
@@ -92,8 +93,8 @@ pub struct GetObjectRequest {
     pub bucket_id: BucketId,
     /// Logical object key.
     pub key: ObjectKey,
-    /// Optional byte range. The tail is clamped to the payload length.
-    pub range: Option<ByteRange>,
+    /// Optional byte range, resolved against the version this read opens.
+    pub range: Option<RangeRequest>,
 }
 
 /// Parameters for opening one immutable historical version.
@@ -105,8 +106,8 @@ pub struct GetObjectVersionRequest {
     pub key: ObjectKey,
     /// Stable requested version.
     pub version_id: VersionId,
-    /// Optional byte range.
-    pub range: Option<ByteRange>,
+    /// Optional byte range, resolved against the version this read opens.
+    pub range: Option<RangeRequest>,
 }
 
 /// Result of opening an object read.

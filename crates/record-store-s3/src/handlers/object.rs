@@ -232,41 +232,19 @@ pub(crate) async fn get_object(
     )?;
     let bucket_name = bucket_name(&bucket, &request_id)?;
     let object_key = object_key(&key, &request_id, &format!("/{bucket}/{key}"))?;
-    let range = if let Some(value) = headers.get(header::RANGE) {
-        let value = value
-            .to_str()
-            .map_err(|_| S3Error::new(S3ErrorKind::InvalidRange, request_id.clone(), &key))?;
-        let metadata = match version {
-            Some(RequestedVersion::Id(version_id)) => {
-                state
-                    .services
-                    .objects
-                    .head_version(&bucket_name, object_key.clone(), version_id)
-                    .await
-            }
-            Some(RequestedVersion::Null) => {
-                state
-                    .services
-                    .objects
-                    .head_null_version(&bucket_name, object_key.clone())
-                    .await
-            }
-            None => {
-                state
-                    .services
-                    .objects
-                    .head(&bucket_name, object_key.clone())
-                    .await
-            }
-        }
-        .map_err(|error| service_error(error, request_id.clone(), &key))?;
-        Some(
-            parse_range(value, metadata.size)
-                .map_err(|kind| S3Error::new(kind, request_id.clone(), &key))?,
-        )
-    } else {
-        None
-    };
+    // Carried unresolved to the read. Which bytes a range selects depends on the
+    // size of the version that is opened, and only the storage layer knows which
+    // one that is.
+    let range = headers
+        .get(header::RANGE)
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| S3ErrorKind::InvalidRange)
+                .and_then(parse_range)
+        })
+        .transpose()
+        .map_err(|kind| S3Error::new(kind, request_id.clone(), &format!("/{bucket}/{key}")))?;
     let result = match version {
         Some(RequestedVersion::Id(version_id)) => {
             state
@@ -616,6 +594,8 @@ pub(crate) async fn copy_object(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::http::{HeaderValue, Method, StatusCode, header};
     use tower::ServiceExt;
 
@@ -1173,6 +1153,121 @@ mod tests {
         )
         .await;
         assert_eq!(impossible.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    /// Reads a range while the key is overwritten just before it is opened, and
+    /// returns what the client was told about the bytes along with the bytes.
+    async fn read_range_during_overwrite(
+        store: &OverwriteBeforeRead,
+        application: &axum::Router,
+        uri: &str,
+        range: &str,
+        overwrite: &'static [u8],
+    ) -> (StatusCode, Option<String>, Option<String>, String) {
+        store.arm(overwrite);
+        let response = send(application, Method::GET, uri, b"", &[("range", range)]).await;
+        (
+            response.status(),
+            response_header(&response, "content-range"),
+            response_header(&response, "content-length"),
+            body_text(response).await,
+        )
+    }
+
+    async fn overwriting_router() -> (tempfile::TempDir, axum::Router, Arc<OverwriteBeforeRead>) {
+        let mut store = None;
+        let (directory, application) = test_router_with_storage(|inner| {
+            let wrapped = Arc::new(OverwriteBeforeRead::new(inner));
+            store = Some(Arc::clone(&wrapped));
+            wrapped
+        })
+        .await;
+        make_bucket(&application, "photos").await;
+        (directory, application, store.expect("wrapped store"))
+    }
+
+    fn partial(range: &str, body: &str) -> (StatusCode, Option<String>, Option<String>, String) {
+        (
+            StatusCode::PARTIAL_CONTENT,
+            Some(range.to_owned()),
+            Some(body.len().to_string()),
+            body.to_owned(),
+        )
+    }
+
+    /// The bytes, `Content-Range` and `Content-Length` all describe the version
+    /// that was opened, even when it replaced another during the request. A
+    /// suffix resolved against the ten-byte version and read from the
+    /// twenty-byte one would be `hij`, which is the end of neither.
+    #[tokio::test]
+    async fn a_range_is_resolved_against_the_version_that_is_read() {
+        let (_directory, application, store) = overwriting_router().await;
+
+        for uri in ["/photos/a.txt", "/photos/a.txt?versionId=null"] {
+            put(&application, "photos", "a.txt", b"0123456789").await;
+            assert_eq!(
+                read_range_during_overwrite(
+                    &store,
+                    &application,
+                    uri,
+                    "bytes=-3",
+                    b"abcdefghijklmnopqrst",
+                )
+                .await,
+                partial("bytes 17-19/20", "rst"),
+                "growing: {uri}"
+            );
+            // Twenty bytes are current now; this overwrite shrinks the object
+            // below the length of the suffix.
+            assert_eq!(
+                read_range_during_overwrite(&store, &application, uri, "bytes=-3", b"xy").await,
+                partial("bytes 0-1/2", "xy"),
+                "shrinking: {uri}"
+            );
+        }
+    }
+
+    /// An overwrite never moves a range requested of an explicit version.
+    #[tokio::test]
+    async fn a_range_of_an_explicit_version_ignores_a_concurrent_overwrite() {
+        let (_directory, application, store) = overwriting_router().await;
+        let enabled = send(
+            &application,
+            Method::PUT,
+            "/photos?versioning",
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            &[],
+        )
+        .await;
+        assert_eq!(enabled.status(), StatusCode::OK);
+        let version =
+            put_returning_version(&application, "photos", "a.txt", b"0123456789", &[]).await;
+
+        assert_eq!(
+            read_range_during_overwrite(
+                &store,
+                &application,
+                &format!("/photos/a.txt?versionId={version}"),
+                "bytes=-3",
+                b"abcdefghijklmnopqrst",
+            )
+            .await,
+            partial("bytes 7-9/10", "789")
+        );
+    }
+
+    /// A range the replaced version could satisfy and the new one cannot is
+    /// refused as unsatisfiable, not reported as a fault worth retrying.
+    #[tokio::test]
+    async fn a_range_the_new_version_cannot_satisfy_is_refused() {
+        let (_directory, application, store) = overwriting_router().await;
+        put(&application, "photos", "a.txt", b"0123456789").await;
+
+        let (status, _, _, body) =
+            read_range_during_overwrite(&store, &application, "/photos/a.txt", "bytes=5-7", b"xy")
+                .await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(xml_value(&body, "Code"), Some("InvalidRange"), "{body}");
     }
 
     /// A client-supplied checksum is a promise about the bytes. Honouring a

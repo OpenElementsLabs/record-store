@@ -28,6 +28,7 @@ pub(crate) fn service_error(
         ServiceError::InvalidPartOrder => S3ErrorKind::InvalidPartOrder,
         ServiceError::EntityTooSmall => S3ErrorKind::EntityTooSmall,
         ServiceError::QuotaExceeded => S3ErrorKind::QuotaExceeded,
+        ServiceError::RangeNotSatisfiable => S3ErrorKind::InvalidRange,
         // Every one of these answers 403 AccessDenied, which is the code an S3
         // client branches on. The distinct message is what tells the operator
         // which of the three it was, and whether anything could have changed it.

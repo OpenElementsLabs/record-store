@@ -490,9 +490,16 @@ mod tests {
     fn malformed_authorization_and_ranges_are_rejected() {
         assert!(ParsedAuthorization::parse("Bearer secret").is_err());
         assert!(ParsedAuthorization::parse("AWS4-HMAC-SHA256 Credential=x").is_err());
-        assert!(parse_range("bytes=5-2", 10).is_err());
-        assert!(parse_range("bytes=0-1,4-5", 10).is_err());
-        assert_eq!(parse_range("bytes=-4", 10).expect("suffix").offset(), 6);
+        assert!(parse_range("bytes=5-2").is_err());
+        assert!(parse_range("bytes=0-1,4-5").is_err());
+        assert_eq!(resolve_range("bytes=-4", 10).offset(), 6);
+    }
+
+    fn resolve_range(value: &str, size: u64) -> record_store_core::ByteRange {
+        parse_range(value)
+            .expect("range is accepted")
+            .resolve(size)
+            .expect("range is satisfiable")
     }
 
     /// A last-byte-pos past the end of the object is not an error — RFC 7233
@@ -501,17 +508,16 @@ mod tests {
     /// the `s3_range_header` fuzz target, which asserts exactly this.
     #[test]
     fn a_range_ending_past_the_object_is_clamped_to_it() {
-        let range = parse_range("bytes=2-9999", 10).expect("range past EOF is accepted");
+        let range = resolve_range("bytes=2-9999", 10);
         assert_eq!((range.offset(), range.length()), (2, 8));
 
         // The suffix form has always clamped; both spellings agree now.
-        let suffix = parse_range("bytes=-9999", 10).expect("oversized suffix is accepted");
+        let suffix = resolve_range("bytes=-9999", 10);
         assert_eq!((suffix.offset(), suffix.length()), (0, 10));
 
         // The case the fuzzer reduced to: a length that would otherwise reach
         // far past the end of a large object.
-        let huge = parse_range("bytes=2222-2222222222222222222", 2_017_613_732_573_609_984)
-            .expect("range is accepted");
+        let huge = resolve_range("bytes=2222-2222222222222222222", 2_017_613_732_573_609_984);
         assert_eq!(huge.offset() + huge.length(), 2_017_613_732_573_609_984);
     }
 
@@ -549,7 +555,7 @@ mod tests {
             query in any::<String>(),
         ) {
             let _ = ParsedAuthorization::parse(&authorization);
-            let _ = parse_range(&range, size);
+            let _ = parse_range(&range).map(|range| range.resolve(size));
             let _ = parse_list_query(&query);
             let canonical = canonical_query(&query);
             prop_assert_eq!(canonical_query(&canonical), canonical);

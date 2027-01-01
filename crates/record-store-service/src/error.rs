@@ -72,6 +72,9 @@ pub enum ServiceError {
     /// Custom metadata exceeded a configured bound.
     #[error("custom metadata exceeds configured limits")]
     MetadataTooLarge,
+    /// The requested byte range selects nothing of the object that was opened.
+    #[error("requested range is not satisfiable")]
+    RangeNotSatisfiable,
     /// Request parameters are invalid.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
@@ -158,6 +161,12 @@ pub(crate) fn map_storage(error: StorageError) -> ServiceError {
         | StorageError::Metadata(error @ MetadataError::InvalidObjectLock(_)) => {
             map_metadata(error)
         }
+        // The range is resolved by the storage layer, so this is where a client
+        // that asked past the end of the object is told so. Left unmapped it
+        // would be a 500, inviting a retry that can never succeed.
+        StorageError::InvalidRequest(CoreError::InvalidByteRange(_)) => {
+            ServiceError::RangeNotSatisfiable
+        }
         StorageError::IntegrityMismatch => ServiceError::IntegrityMismatch,
         StorageError::ClusterUnavailable(reason) => ServiceError::ClusterUnavailable(reason),
         StorageError::NoHealthyReplica => {
@@ -232,6 +241,16 @@ mod tests {
         assert!(matches!(
             map_storage(StorageError::Metadata(MetadataError::QuotaExceeded)),
             ServiceError::QuotaExceeded
+        ));
+    }
+
+    #[test]
+    fn an_unsatisfiable_range_keeps_its_own_category() {
+        assert!(matches!(
+            map_storage(StorageError::InvalidRequest(CoreError::InvalidByteRange(
+                "past the end".into()
+            ))),
+            ServiceError::RangeNotSatisfiable
         ));
     }
 

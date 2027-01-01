@@ -12,8 +12,8 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::Md5;
 use record_store_core::{
     BucketId, ByteRange, Checksum, CoreError, ETag, MultipartUploadState, ObjectId, ObjectKey,
-    ObjectMetadata, ObjectVersionRecord, PayloadFormat, ResolvedByteRange, Timestamp, UploadedPart,
-    VersionId, WriteOrigin,
+    ObjectMetadata, ObjectVersionRecord, PayloadFormat, RangeRequest, ResolvedByteRange, Timestamp,
+    UploadedPart, VersionId, WriteOrigin,
 };
 use record_store_metadata::{
     DeleteObjectResult, MetadataError, MetadataRepository, NewDeleteMarker,
@@ -469,8 +469,14 @@ impl LocalFilesystemStore {
     async fn open_metadata(
         &self,
         metadata: ObjectMetadata,
-        range: Option<ByteRange>,
+        range: Option<RangeRequest>,
     ) -> Result<GetObjectResult, StorageError> {
+        // Resolved here, against the version being opened, and nowhere earlier:
+        // a size read by a separate call may belong to a version that has since
+        // been replaced.
+        let range = range
+            .map(|range| range.resolve(metadata.size))
+            .transpose()?;
         let (resolved_range, body) = self
             .open_payload(
                 metadata.id,
@@ -778,6 +784,10 @@ impl ObjectStore for LocalFilesystemStore {
         &self,
         request: GetObjectVersionRequest,
     ) -> Result<GetObjectResult, StorageError> {
+        // Held until the payload is open, as in `get`, so that a version being
+        // removed is either read whole or reported as gone.
+        let key_lock = self.key_lock(request.bucket_id, &request.key)?;
+        let _publication_guard = key_lock.read().await;
         let record = self
             .metadata
             .get_object_version(request.bucket_id, &request.key, request.version_id)
@@ -1077,7 +1087,7 @@ mod tests {
             .get(GetObjectRequest {
                 bucket_id: bucket.id,
                 key: key("a.txt"),
-                range: Some(ByteRange::new(2, 4).expect("range")),
+                range: Some(ByteRange::new(2, 4).expect("range").into()),
             })
             .await
             .expect("get");
@@ -1257,7 +1267,7 @@ mod tests {
             .get(GetObjectRequest {
                 bucket_id: bucket.id,
                 key: key("a.txt"),
-                range: Some(ByteRange::new(3, 3).expect("range")),
+                range: Some(ByteRange::new(3, 3).expect("range").into()),
             })
             .await
             .expect("get");

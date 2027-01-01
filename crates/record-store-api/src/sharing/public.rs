@@ -206,7 +206,7 @@ pub(crate) async fn public_share_content(
     let range = if budgeted {
         None
     } else {
-        crate::dto::parse_preview_range(&headers, metadata.size, &request_id)?
+        crate::dto::parse_preview_range(&headers, &request_id)?
     };
 
     let disposition = if query.download {
@@ -359,16 +359,19 @@ pub(crate) async fn public_embed_content(
         return Ok(response);
     }
 
-    let range = crate::dto::parse_preview_range(&headers, metadata.size, &request_id)?;
+    let range = crate::dto::parse_preview_range(&headers, &request_id)?;
     let result = open_stream(&state, &link.target, range, &request_id).await?;
     state.sharing_metrics.embed_request();
+    // The entity tag has to name the bytes in this response, or a browser would
+    // go on revalidating one version's bytes under another's tag.
+    let served = result.metadata.clone();
     let mut response = byte_response(result, &metadata, disposition, true);
     apply_embed_headers(
         response.headers_mut(),
         &link,
         decision,
         presented_origin,
-        &metadata,
+        &served,
     );
     Ok(response)
 }
