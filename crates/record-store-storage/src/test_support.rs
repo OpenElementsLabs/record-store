@@ -3,12 +3,13 @@
 use std::{
     collections::HashMap,
     io,
+    path::Path,
     sync::{Arc, Mutex},
 };
 
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, ObjectKey, OrganizationId, Timestamp,
-    VersioningState, WriteOrigin,
+    Bucket, BucketId, BucketName, BucketQuota, ObjectId, ObjectKey, OrganizationId, PartNumber,
+    Timestamp, UploadId, VersioningState, WriteOrigin,
 };
 use record_store_metadata::{MetadataRepository, RedbMetadataRepository};
 use tempfile::TempDir;
@@ -16,7 +17,10 @@ use tokio::sync::Notify;
 
 use crate::maintenance::filesystem;
 use crate::publish::PublicationStep;
-use crate::{LocalFilesystemStore, ObjectStore, PutObjectRequest, StorageError, upload_stream};
+use crate::{
+    LocalFilesystemStore, ObjectStore, PutMultipartPartRequest, PutObjectRequest, StorageError,
+    upload_stream,
+};
 
 /// Stops or fails a store's next publication at a chosen step.
 ///
@@ -149,8 +153,6 @@ pub(crate) async fn put(
             content_type: None,
             custom_metadata: Default::default(),
             expected_checksum: None,
-            object_id: None,
-            protocol_etag: None,
             object_lock: None,
             origin: WriteOrigin::Direct,
             body: upload_stream(futures_util::stream::once(async move { Ok(owned) })),
@@ -162,4 +164,51 @@ pub(crate) async fn put(
 /// Returns the catalog a store was opened over, for tests that need to seed it.
 pub(crate) fn metadata_of(store: &LocalFilesystemStore) -> Arc<dyn MetadataRepository> {
     Arc::clone(&store.metadata)
+}
+
+/// A request that stores `body` as one part.
+pub(crate) fn part_request(
+    upload_id: UploadId,
+    number: u16,
+    body: &'static [u8],
+) -> PutMultipartPartRequest {
+    PutMultipartPartRequest {
+        upload_id,
+        number: PartNumber::new(number).expect("part number"),
+        expected_checksum: None,
+        body: upload_stream(futures_util::stream::once(async move {
+            Ok(bytes::Bytes::from_static(body))
+        })),
+    }
+}
+
+/// Every payload file on disk, by object id.
+pub(crate) fn payloads(root: &Path) -> Vec<ObjectId> {
+    fn walk(directory: &Path, found: &mut Vec<ObjectId>) {
+        for entry in std::fs::read_dir(directory).expect("read directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else {
+                let name = path.file_name().and_then(|name| name.to_str());
+                let id = uuid::Uuid::parse_str(name.expect("name")).expect("payload name");
+                found.push(ObjectId::from_uuid(id));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&root.join("objects"), &mut found);
+    found.sort_unstable();
+    found
+}
+
+/// Recovery records still waiting beside the staging files.
+pub(crate) fn records(root: &Path) -> usize {
+    std::fs::read_dir(root.join("tmp"))
+        .expect("read staging directory")
+        .filter(|entry| {
+            let path = entry.as_ref().expect("entry").path();
+            path.extension().is_some_and(|kind| kind == "publish")
+        })
+        .count()
 }

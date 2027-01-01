@@ -2,10 +2,10 @@
 
 use async_trait::async_trait;
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, CorsConfiguration, LifecycleRule, LifecycleRuleId,
-    MultipartUpload, MutationEvent, ObjectId, ObjectKey, ObjectLockConfiguration, ObjectLockState,
-    ObjectMetadata, ObjectVersionRecord, PartNumber, StorageUsage, UploadId, UploadedPart,
-    VersionId, VersioningState, WriteOrigin,
+    Bucket, BucketId, BucketName, BucketQuota, Checksum, CorsConfiguration, LifecycleRule,
+    LifecycleRuleId, MultipartUpload, MutationEvent, ObjectId, ObjectKey, ObjectLockConfiguration,
+    ObjectLockState, ObjectMetadata, ObjectVersionRecord, PartNumber, StorageUsage, UploadId,
+    UploadedPart, VersionId, VersioningState, WriteOrigin,
 };
 
 use crate::*;
@@ -150,15 +150,33 @@ pub trait MetadataRepository: Send + Sync {
         &self,
         request: ListMultipartUploadsRequest,
     ) -> Result<MultipartUploadPage, MetadataError>;
-    async fn begin_multipart_completion(
+    /// Claims an upload for the completion attempt that will publish `object_id`.
+    ///
+    /// Replaces the claim of an earlier attempt, which can then no longer commit.
+    async fn claim_multipart_completion(
         &self,
         id: UploadId,
         object_id: ObjectId,
     ) -> Result<MultipartUpload, MetadataError>;
-    async fn finish_multipart_upload(
+    /// Publishes the object a claimed completion assembled, removes the upload,
+    /// queues its parts for cleanup and saves the result, in one transaction.
+    ///
+    /// Refused with [`MetadataError::MultipartStateConflict`] unless the payload
+    /// of `metadata` is the one currently claimed.
+    async fn complete_multipart_upload(
         &self,
         id: UploadId,
-    ) -> Result<MultipartCleanupResult, MetadataError>;
+        metadata: &ObjectMetadata,
+        manifest: &Checksum,
+    ) -> Result<MultipartCommitResult, MetadataError>;
+    /// Returns the saved result of a completed upload.
+    ///
+    /// Expired results are removed by later completions, so one may still be
+    /// returned here; see [`MultipartCompletion::expired_at`].
+    async fn get_multipart_completion(
+        &self,
+        id: UploadId,
+    ) -> Result<Option<MultipartCompletion>, MetadataError>;
     async fn abort_multipart_upload(
         &self,
         id: UploadId,

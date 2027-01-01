@@ -23,6 +23,7 @@ pub use tx::LockRelease;
 pub use types::{
     BucketUsageSummary, DeleteObjectResult, DeleteVersionResult, ListMultipartUploadsRequest,
     ListObjectVersionsRequest, ListObjectsRequest, ListedObjectVersion, LockedVersion,
-    LockedVersionPage, MultipartCleanupResult, MultipartUploadPage, ObjectCommitResult,
+    LockedVersionPage, MULTIPART_COMPLETION_RETENTION, MultipartCleanupResult,
+    MultipartCommitResult, MultipartCompletion, MultipartUploadPage, ObjectCommitResult,
     ObjectMetadataPage, ObjectVersionPage, PayloadReferencePage,
 };

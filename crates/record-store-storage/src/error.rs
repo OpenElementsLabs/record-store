@@ -21,6 +21,9 @@ pub enum StorageError {
     /// A cluster operation named a device this process does not serve.
     #[error("device {0} is not configured on this node")]
     UnknownDevice(DeviceId),
+    /// An upload was completed with a different part list than the one supplied.
+    #[error("the part list is not the one the multipart upload was completed with")]
+    InvalidPart,
     /// A supplied checksum did not match the streamed payload.
     #[error("checksum mismatch: expected {expected}, calculated {actual}")]
     ChecksumMismatch {

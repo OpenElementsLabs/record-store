@@ -3,13 +3,16 @@
 use std::sync::atomic::Ordering;
 
 use record_store_core::{
-    BucketName, MultipartUpload, MultipartUploadState, ObjectKey, PartNumber, Timestamp, UploadId,
-    UploadedPart,
+    BucketId, BucketName, MultipartUpload, MultipartUploadState, ObjectKey, PartNumber, Timestamp,
+    UploadId, UploadedPart,
 };
 use record_store_metadata::ListMultipartUploadsRequest as MetadataMultipartListRequest;
-use record_store_storage::{CompleteMultipartRequest, PutMultipartPartRequest, PutObjectResult};
+use record_store_storage::{
+    CompleteMultipartRequest, PutMultipartPartRequest, PutObjectResult, completed_multipart,
+    manifest_digest,
+};
 
-use crate::error::map_storage;
+use crate::error::{map_metadata, map_storage};
 use crate::*;
 
 impl ObjectService {
@@ -96,6 +99,9 @@ impl ObjectService {
     }
 
     /// Validates a manifest and atomically publishes the composed object.
+    ///
+    /// Asking again is safe: a client whose first response was lost gets the
+    /// result of the completion that succeeded, for as long as it is kept.
     pub async fn complete_multipart(
         &self,
         request: ServiceCompleteMultipartRequest,
@@ -105,12 +111,52 @@ impl ObjectService {
         let bucket = self.resolve_bucket(&request.bucket).await?;
         let lock = self.coordinator.lock(bucket.id)?;
         let _guard = lock.read().await;
+        let completion = match self.completion_request(bucket.id, &request).await {
+            Ok(completion) => completion,
+            // There is nothing left to complete. It may have been completed
+            // before, or just now by a request this one overlaps with.
+            Err(ServiceError::MultipartUploadNotFound) => {
+                let manifest = manifest_digest(
+                    request
+                        .manifest
+                        .iter()
+                        .map(|part| (part.number, &part.etag)),
+                );
+                return completed_multipart(
+                    self.metadata.as_ref(),
+                    bucket.id,
+                    &request.key,
+                    request.upload_id,
+                    &manifest,
+                )
+                .await
+                .map_err(map_storage);
+            }
+            Err(error) => return Err(error),
+        };
+        let result = self
+            .storage
+            .complete_multipart(completion)
+            .await
+            .map_err(map_storage)?;
+        self.metrics
+            .upload_bytes
+            .fetch_add(result.metadata.size, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    /// Matches a manifest against the parts that are stored for its upload.
+    async fn completion_request(
+        &self,
+        bucket_id: BucketId,
+        request: &ServiceCompleteMultipartRequest,
+    ) -> Result<CompleteMultipartRequest, ServiceError> {
         let upload = self
             .metadata
             .get_multipart_upload(request.upload_id)
             .await?
             .ok_or(ServiceError::MultipartUploadNotFound)?;
-        if upload.bucket_id != bucket.id || upload.key != request.key {
+        if upload.bucket_id != bucket_id || upload.key != request.key {
             return Err(ServiceError::MultipartUploadNotFound);
         }
         if request.manifest.is_empty() || request.manifest.len() > PartNumber::MAX as usize {
@@ -126,7 +172,8 @@ impl ObjectService {
         let persisted = self
             .metadata
             .list_multipart_parts(upload.id, None, PartNumber::MAX as usize)
-            .await?;
+            .await
+            .map_err(map_metadata)?;
         let by_number = persisted
             .into_iter()
             .map(|part| (part.number, part))
@@ -142,18 +189,13 @@ impl ObjectService {
             }
             parts.push(part.clone());
         }
-        let result = self
-            .storage
-            .complete_multipart(CompleteMultipartRequest { upload, parts })
-            .await
-            .map_err(map_storage)?;
-        self.metrics
-            .upload_bytes
-            .fetch_add(result.metadata.size, Ordering::Relaxed);
-        Ok(result)
+        Ok(CompleteMultipartRequest { upload, parts })
     }
 
     /// Aborts an upload and schedules all durable parts for cleanup.
+    ///
+    /// A completion already in progress is waited for. If it succeeds, the upload
+    /// no longer exists and the abort is told so; the object stays.
     pub async fn abort_multipart(
         &self,
         bucket_name: &BucketName,
@@ -171,7 +213,10 @@ impl ObjectService {
         if upload.bucket_id != bucket.id || upload.key != *key {
             return Err(ServiceError::MultipartUploadNotFound);
         }
-        self.metadata.abort_multipart_upload(upload_id).await?;
+        self.storage
+            .abort_multipart(upload_id)
+            .await
+            .map_err(map_storage)?;
         if let Err(error) = self
             .storage
             .cleanup_pending(10_000, &tokio_util::sync::CancellationToken::new())
@@ -215,6 +260,7 @@ impl ObjectService {
 #[cfg(test)]
 mod tests {
     use record_store_core::{BucketName, CompletedPart, ETag, ObjectKey, PartNumber, UploadId};
+    use record_store_storage::PutObjectResult;
 
     use crate::test_support::{body, services};
     use crate::{
@@ -276,7 +322,7 @@ mod tests {
         services: &Services,
         upload_id: UploadId,
         manifest: Vec<CompletedPart>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<PutObjectResult, ServiceError> {
         services
             .objects
             .complete_multipart(ServiceCompleteMultipartRequest {
@@ -286,7 +332,62 @@ mod tests {
                 manifest,
             })
             .await
-            .map(|_| ())
+    }
+
+    /// SDKs send a completion again when the first answer is slow, so the two
+    /// overlap. Wherever the second one is when the first commits, both clients
+    /// are told about the same version.
+    #[tokio::test]
+    async fn overlapping_completions_are_told_about_the_same_version() {
+        let (_directory, services) = services().await;
+        let (upload_id, manifest) = upload_with(&services, &[16]).await;
+        let (first, second) = tokio::join!(
+            complete(&services, upload_id, manifest.clone()),
+            complete(&services, upload_id, manifest),
+        );
+        assert_eq!(first.expect("first"), second.expect("second"));
+    }
+
+    /// The answer to a retry depends on the part list alone. A list the upload
+    /// was not completed with describes an object that does not exist.
+    #[tokio::test]
+    async fn a_retry_is_answered_only_for_the_parts_that_were_completed() {
+        let (_directory, services) = services().await;
+        let (upload_id, manifest) = upload_with(&services, &[MINIMUM_PART, 16]).await;
+        let completed = complete(&services, upload_id, manifest.clone())
+            .await
+            .expect("complete");
+        assert_eq!(
+            complete(&services, upload_id, manifest.clone())
+                .await
+                .expect("retry"),
+            completed
+        );
+
+        let mut fewer = manifest.clone();
+        fewer.pop();
+        let mut changed = manifest.clone();
+        changed[1].etag = ETag::new("00000000000000000000000000000000").expect("etag");
+        for other in [fewer, changed, Vec::new()] {
+            assert!(matches!(
+                complete(&services, upload_id, other).await,
+                Err(ServiceError::InvalidPart)
+            ));
+        }
+
+        let elsewhere = services
+            .objects
+            .complete_multipart(ServiceCompleteMultipartRequest {
+                bucket: bucket(),
+                key: ObjectKey::new("somewhere-else.bin").expect("object key"),
+                upload_id,
+                manifest,
+            })
+            .await;
+        assert!(
+            matches!(elsewhere, Err(ServiceError::MultipartUploadNotFound)),
+            "a saved result is not given out for another key"
+        );
     }
 
     /// The manifest is the client's assertion about assembly order. Accepting a

@@ -68,6 +68,22 @@ publishes, so keep it factual and written for the people upgrading.
 
 ### Fixed
 
+- **Completing a multipart upload twice no longer loses the object.** When two
+  `CompleteMultipartUpload` requests for one upload overlapped, which happens when an
+  SDK retries after a timeout, both could publish the same file. In a bucket without
+  versioning the second commit then deleted it, although a client had been told the
+  upload succeeded. In a versioned bucket, a retry after an overwrite could rewrite the
+  older version's file and put it back on top. An upload is now completed once:
+    - A second completion waits for the one in progress and gets the same result.
+    - A retry gets the saved result for 24 hours, even if the key has been overwritten
+      or deleted. A retry with a different part list gets `InvalidPart`.
+    - An abort waits for a completion in progress. If the completion succeeds, the
+      abort gets `NoSuchUpload` and the object stays. Before, the abort could succeed
+      while the object was published anyway.
+
+  Results are kept in a new table of the metadata catalog. Nothing is migrated and the
+  schema version stays the same.
+
 - **A failed multipart part upload no longer leaves its file on disk.** A disk
   error, crash or cancelled request after the part was moved into place could leave
   a file that nothing would ever remove. Parts now get the same recovery record as

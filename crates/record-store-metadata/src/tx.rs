@@ -242,6 +242,35 @@ pub(crate) fn latest_version(
     let (_, id) = entry.map_err(|e| backend("read latest version", e))?;
     read_tx(write, VERSIONS, id.value(), "resolve latest version")
 }
+/// Whether any version of a key, current or not, holds the given payload.
+pub(crate) fn key_holds_payload(
+    write: &redb::WriteTransaction,
+    bucket: BucketId,
+    key: &ObjectKey,
+    payload: ObjectId,
+) -> Result<bool, MetadataError> {
+    let prefix = exact_version_prefix(bucket, key);
+    let end = prefix_successor(&prefix);
+    let table = write
+        .open_table(VERSION_ORDER)
+        .map_err(|e| backend("open version order", e))?;
+    for entry in table
+        .range(prefix.as_slice()..end.as_slice())
+        .map_err(|e| backend("range versions", e))?
+    {
+        let (_, id) = entry.map_err(|e| backend("read version order", e))?;
+        let record: Option<ObjectVersionRecord> =
+            read_tx(write, VERSIONS, id.value(), "resolve version")?;
+        if record
+            .as_ref()
+            .and_then(as_object)
+            .is_some_and(|metadata| metadata.id == payload)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 pub(crate) fn publish_current(
     write: &redb::WriteTransaction,
     key: &[u8],

@@ -9,7 +9,6 @@ license.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-hex.workspace = true
 md-5.workspace = true
 record-store-audit = { path = "../record-store-audit" }
 record-store-cluster = { path = "../record-store-cluster" }

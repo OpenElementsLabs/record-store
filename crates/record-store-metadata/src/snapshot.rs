@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::backend;
 use crate::schema::{
     BUCKET_NAMES, BUCKET_USAGE, BUCKETS, CLEANUP, CLOCK, COUNTERS, LIFECYCLE_RULES, MARKERS,
-    MULTIPART, MULTIPART_ORDER, MUTATION_EVENTS, NULL_VERSIONS, OBJECT_LOCKS, OBJECTS, PARTS,
-    SCHEMA, VERSION_ORDER, VERSIONS,
+    MULTIPART, MULTIPART_COMPLETION_ORDER, MULTIPART_COMPLETIONS, MULTIPART_ORDER, MUTATION_EVENTS,
+    NULL_VERSIONS, OBJECT_LOCKS, OBJECTS, PARTS, SCHEMA, VERSION_ORDER, VERSIONS,
 };
 use crate::*;
 
@@ -32,6 +32,8 @@ pub(crate) const BYTE_TABLES: &[TableDefinition<'static, &'static [u8], &'static
     MULTIPART,
     MULTIPART_ORDER,
     PARTS,
+    MULTIPART_COMPLETIONS,
+    MULTIPART_COMPLETION_ORDER,
     BUCKET_USAGE,
     LIFECYCLE_RULES,
     // Object Lock state is authoritative retention. A snapshot that omitted it
@@ -400,6 +402,24 @@ mod tests {
             .put_multipart_part(&part(upload_record.id, 1, 64))
             .await
             .expect("put part");
+        let completed = upload(source_bucket.id, "done.bin");
+        source
+            .create_multipart_upload(&completed)
+            .await
+            .expect("create upload");
+        let assembled = object(source_bucket.id, "done.bin", 0);
+        source
+            .claim_multipart_completion(completed.id, assembled.id)
+            .await
+            .expect("claim");
+        source
+            .complete_multipart_upload(
+                completed.id,
+                &assembled,
+                &record_store_core::Checksum::sha256([7; 32]),
+            )
+            .await
+            .expect("complete");
 
         let expected_objects = source.storage_usage().await.expect("usage").object_count;
         drop(source);
@@ -450,6 +470,15 @@ mod tests {
                 .expect("read")
                 .is_some(),
             "in-flight uploads have to survive a snapshot"
+        );
+        assert_eq!(
+            target
+                .get_multipart_completion(completed.id)
+                .await
+                .expect("read")
+                .expect("a retry may reach the member that was restored")
+                .metadata,
+            assembled
         );
         assert_eq!(
             target.storage_usage().await.expect("usage").object_count,

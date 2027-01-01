@@ -50,8 +50,6 @@ impl ObjectService {
                 content_type: request.content_type,
                 custom_metadata: request.custom_metadata,
                 expected_checksum: request.expected_checksum,
-                object_id: None,
-                protocol_etag: None,
                 object_lock,
                 origin: WriteOrigin::Direct,
                 body: request.body,

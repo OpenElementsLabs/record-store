@@ -14,6 +14,7 @@ mod integrity;
 mod layout;
 mod local_store;
 mod maintenance;
+mod multipart;
 mod object_store;
 mod publish;
 mod replica;
@@ -26,6 +27,10 @@ pub use device_store::DeviceStore;
 pub use encryption::object_key_reference;
 pub use error::StorageError;
 pub use local_store::LocalFilesystemStore;
+pub use multipart::{
+    ClaimedCompletion, CompletionStart, UploadLocks, claim_completion, completed_multipart,
+    manifest_digest,
+};
 pub use object_store::ObjectStore;
 pub use replica::{
     ReadReplicaRequest, ReplicaCommitment, ReplicaExpectation, ReplicaReadResult, ReplicaStat,

@@ -55,10 +55,13 @@ at 5 MiB or above — 8 MiB or 16 MiB is a reasonable working default.
 
 ## `InvalidPart`
 
-A part in the completion list does not match what was uploaded. Either:
+A part in the completion list does not match what was uploaded. One of these applies:
 
-- The part number was never uploaded, or
+- The part number was never uploaded.
 - The ETag in the manifest does not match the stored part.
+- The upload has already been completed, with a different part list. A
+  [retry](../guides/multipart-uploads.md#retrying-a-completion) has to send the same
+  one.
 
 Use the ETag returned by each `UploadPart` response, verbatim. Do not compute it
 yourself.

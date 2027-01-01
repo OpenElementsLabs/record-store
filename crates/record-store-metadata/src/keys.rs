@@ -1,7 +1,8 @@
 //! Durable single-node metadata catalog.
 
 use record_store_core::{
-    BucketId, MultipartUpload, ObjectKey, ObjectVersionRecord, PartNumber, UploadId, VersionId,
+    BucketId, MultipartUpload, ObjectKey, ObjectVersionRecord, PartNumber, Timestamp, UploadId,
+    VersionId,
 };
 
 pub(crate) fn bucket_key(id: BucketId) -> Vec<u8> {
@@ -44,6 +45,18 @@ pub(crate) fn multipart_order_key(upload: &MultipartUpload) -> Vec<u8> {
     out.extend_from_slice(&(upload.initiated_at.unix_micros().max(0) as u64).to_be_bytes());
     out.extend_from_slice(upload.id.as_uuid().as_bytes().as_slice());
     out
+}
+/// Orders completed uploads by when they completed, so that the expired ones are
+/// a prefix of the table.
+pub(crate) fn completion_order_key(completed_at: Timestamp, id: UploadId) -> Vec<u8> {
+    let mut out = completion_order_prefix(completed_at);
+    out.extend_from_slice(id.as_uuid().as_bytes().as_slice());
+    out
+}
+pub(crate) fn completion_order_prefix(completed_at: Timestamp) -> Vec<u8> {
+    (completed_at.unix_micros().max(0) as u64)
+        .to_be_bytes()
+        .to_vec()
 }
 pub(crate) fn part_key(id: UploadId, number: PartNumber) -> Vec<u8> {
     let mut out = id.as_uuid().as_bytes().as_slice().to_vec();

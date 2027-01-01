@@ -154,9 +154,8 @@ impl LocalFilesystemStore {
 
     /// Removes the record of a payload this call did not move.
     ///
-    /// A multipart completion retries under the object id it reserved, so a file
-    /// may already be there from an earlier attempt. It is not this call's to
-    /// remove, and its record has to stay with it.
+    /// An object id is published once, so no file should be there. If one is, it
+    /// is not this call's to remove, and its record has to stay with it.
     async fn withdraw_record(&self, published: &PublishedPayload) {
         if matches!(fs::try_exists(&published.payload).await, Ok(false)) {
             cleanup_file(&published.record).await;
@@ -188,17 +187,17 @@ fn commit_outcome_is_unknown(error: &MetadataError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use futures_util::TryStreamExt;
     use record_store_core::{
-        Bucket, MultipartUpload, MultipartUploadState, ObjectId, ObjectKey, PartNumber,
-        PayloadFormat, Timestamp, UploadId, UploadedPart, WriteOrigin,
+        Bucket, MultipartUpload, MultipartUploadState, ObjectId, ObjectKey, PayloadFormat,
+        Timestamp, UploadId, UploadedPart, WriteOrigin,
     };
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::{PublicationFaults, metadata_of, store};
+    use crate::test_support::{
+        PublicationFaults, metadata_of, part_request, payloads, records, store,
+    };
 
     const INTERRUPTIONS: [PublicationStep; 4] = [
         PublicationStep::RecordWritten,
@@ -270,51 +269,6 @@ mod tests {
             .expect("restart");
             (self.directory, store, self.upload, self.first)
         }
-    }
-
-    fn part_request(
-        upload_id: UploadId,
-        number: u16,
-        body: &'static [u8],
-    ) -> PutMultipartPartRequest {
-        PutMultipartPartRequest {
-            upload_id,
-            number: PartNumber::new(number).expect("part number"),
-            expected_checksum: None,
-            body: upload_stream(futures_util::stream::once(async move {
-                Ok(bytes::Bytes::from_static(body))
-            })),
-        }
-    }
-
-    /// Every payload file on disk, by object id.
-    fn payloads(root: &Path) -> Vec<ObjectId> {
-        fn walk(directory: &Path, found: &mut Vec<ObjectId>) {
-            for entry in std::fs::read_dir(directory).expect("read directory") {
-                let path = entry.expect("entry").path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else {
-                    let name = path.file_name().and_then(|name| name.to_str());
-                    let id = uuid::Uuid::parse_str(name.expect("name")).expect("payload name");
-                    found.push(ObjectId::from_uuid(id));
-                }
-            }
-        }
-        let mut found = Vec::new();
-        walk(&root.join("objects"), &mut found);
-        found.sort_unstable();
-        found
-    }
-
-    fn records(root: &Path) -> usize {
-        std::fs::read_dir(root.join("tmp"))
-            .expect("read staging directory")
-            .filter(|entry| {
-                let path = entry.as_ref().expect("entry").path();
-                path.extension().is_some_and(|kind| kind == "publish")
-            })
-            .count()
     }
 
     async fn stored_parts(store: &LocalFilesystemStore, upload: UploadId) -> Vec<UploadedPart> {
@@ -392,8 +346,6 @@ mod tests {
                 content_type: None,
                 custom_metadata: Default::default(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(futures_util::stream::once(async {
@@ -532,10 +484,10 @@ mod tests {
         }
     }
 
-    /// A completion retries under the object id it reserved. Failing before the
-    /// rename must leave an earlier attempt's file tracked.
+    /// Failing before the rename must leave a file that is already in the final
+    /// location tracked, whoever put it there.
     #[tokio::test]
-    async fn a_retry_that_fails_early_keeps_the_record_of_the_file_already_there() {
+    async fn a_publication_that_fails_early_keeps_the_record_of_a_file_already_there() {
         let fixture = Fixture::new().await;
         let object_id = fixture.first.object_id;
         let staged = fixture.store.layout.temporary_path(object_id);

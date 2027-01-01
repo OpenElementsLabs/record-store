@@ -146,6 +146,7 @@ pub(crate) fn map_storage(error: StorageError) -> ServiceError {
         StorageError::Metadata(MetadataError::MultipartUploadNotFound) => {
             ServiceError::MultipartUploadNotFound
         }
+        StorageError::InvalidPart => ServiceError::InvalidPart,
         StorageError::Metadata(MetadataError::QuotaExceeded) => ServiceError::QuotaExceeded,
         // Object Lock is enforced inside the metadata transaction, so on the
         // delete path it surfaces wrapped in a storage error. Left unmapped it

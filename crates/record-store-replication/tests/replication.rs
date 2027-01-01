@@ -28,10 +28,11 @@ use record_store_consensus::{
     ReplicatedMetadataRepository,
 };
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, Checksum, ClusterId, NodeId, ObjectId, ObjectKey,
-    OrganizationId, PayloadFormat, SignedDuration, Timestamp, VersioningState, WriteOrigin,
+    Bucket, BucketId, BucketName, BucketQuota, Checksum, ClusterId, MultipartUpload,
+    MultipartUploadState, NodeId, ObjectId, ObjectKey, OrganizationId, PartNumber, PayloadFormat,
+    SignedDuration, Timestamp, UploadId, VersioningState, WriteOrigin,
 };
-use record_store_metadata::MetadataRepository;
+use record_store_metadata::{MetadataError, MetadataRepository};
 use record_store_replication::{
     ClusterContext, DistributedObjectStore, DistributedSettings, TaskExecutor,
     tasks::MovementLimits,
@@ -42,8 +43,8 @@ use record_store_rpc::{
     TlsSettings, TransferExpectation, TransferStream,
 };
 use record_store_storage::{
-    DeviceStore, LocalFilesystemStore, ObjectStore, PutObjectRequest, ReplicaStore, StorageError,
-    upload_stream,
+    CompleteMultipartRequest, DeviceStore, LocalFilesystemStore, ObjectStore,
+    PutMultipartPartRequest, PutObjectRequest, ReplicaStore, StorageError, upload_stream,
 };
 use sha2::{Digest, Sha256};
 
@@ -567,8 +568,6 @@ impl Harness {
                 content_type: Some("application/octet-stream".into()),
                 custom_metadata: BTreeMap::new(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(futures_util::stream::once(async move { Ok(chunk) })),
@@ -1632,6 +1631,116 @@ async fn deleting_an_object_removes_it_across_the_cluster() {
             })),
         "every replica must be retired"
     );
+}
+
+impl Harness {
+    /// Stores an upload with one part and returns the request that completes it.
+    async fn multipart_upload(&self, key: &str, body: &'static [u8]) -> CompleteMultipartRequest {
+        let upload = MultipartUpload {
+            id: UploadId::new(),
+            bucket_id: self.bucket_id,
+            key: ObjectKey::new(key).expect("valid key"),
+            content_type: None,
+            custom_metadata: BTreeMap::new(),
+            object_lock: None,
+            initiated_at: Timestamp::now(),
+            state: MultipartUploadState::Active,
+        };
+        self.context
+            .metadata
+            .create_multipart_upload(&upload)
+            .await
+            .expect("create upload");
+        let part = self
+            .store
+            .put_multipart_part(PutMultipartPartRequest {
+                upload_id: upload.id,
+                number: PartNumber::new(1).expect("part number"),
+                expected_checksum: None,
+                body: upload_stream(futures_util::stream::once(async move {
+                    Ok(Bytes::from_static(body))
+                })),
+            })
+            .await
+            .expect("put part");
+        CompleteMultipartRequest {
+            upload,
+            parts: vec![part],
+        }
+    }
+}
+
+/// The replicated store follows the same rules as the local one: the upload is
+/// settled with the commit that publishes it, and a retry is answered from the
+/// saved result whatever has become of the key.
+#[tokio::test]
+async fn a_replicated_completion_is_published_once_and_remembered() {
+    let harness = Harness::new(2, 3, WriteAcknowledgement::All).await;
+    let request = harness.multipart_upload("big.bin", b"assembled").await;
+    let completed = harness
+        .store
+        .complete_multipart(request.clone())
+        .await
+        .expect("complete");
+    assert_eq!(harness.get("big.bin").await.expect("read"), b"assembled");
+    assert!(
+        harness
+            .context
+            .metadata
+            .get_multipart_upload(request.upload.id)
+            .await
+            .expect("read upload")
+            .is_none()
+    );
+
+    harness
+        .put("big.bin", b"overwrite")
+        .await
+        .expect("overwrite");
+    let retried = harness
+        .store
+        .complete_multipart(request.clone())
+        .await
+        .expect("retry");
+    assert_eq!(retried, completed);
+    assert!(matches!(
+        harness.store.abort_multipart(request.upload.id).await,
+        Err(StorageError::Metadata(
+            MetadataError::MultipartUploadNotFound
+        ))
+    ));
+    assert_eq!(harness.get("big.bin").await.expect("read"), b"overwrite");
+}
+
+/// Two nodes do not share the lock that makes requests take turns, so here the
+/// claim in the catalog is all there is. One of them may be turned away, but
+/// whatever was acknowledged is the one version that exists, and it is readable.
+#[tokio::test]
+async fn completions_on_two_nodes_publish_one_object() {
+    let harness = Harness::new(2, 3, WriteAcknowledgement::All).await;
+    let other_node = DistributedObjectStore::new(
+        Arc::clone(&harness.context),
+        DistributedSettings::new(PayloadFormat::Plaintext),
+    );
+    let request = harness.multipart_upload("big.bin", b"assembled").await;
+    let (first, second) = tokio::join!(
+        harness.store.complete_multipart(request.clone()),
+        other_node.complete_multipart(request),
+    );
+    let acknowledged: Vec<_> = [first, second].into_iter().flatten().collect();
+    assert!(!acknowledged.is_empty(), "one of them completes");
+    let current = harness
+        .store
+        .head(HeadObjectRequest {
+            bucket_id: harness.bucket_id,
+            key: ObjectKey::new("big.bin").expect("key"),
+        })
+        .await
+        .expect("current version");
+    for result in acknowledged {
+        assert_eq!(result.metadata, current);
+    }
+    assert_eq!(harness.get("big.bin").await.expect("read"), b"assembled");
 }
 
 /// Reads and deletes of something that was never written must report absence

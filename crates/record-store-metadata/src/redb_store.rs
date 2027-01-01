@@ -4,7 +4,7 @@ use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, CorsConfiguration, DEFAULT_CACHE_BYTES,
+    Bucket, BucketId, BucketName, BucketQuota, Checksum, CorsConfiguration, DEFAULT_CACHE_BYTES,
     LifecycleRule, LifecycleRuleId, MultipartUpload, MutationEvent, ObjectId, ObjectKey,
     ObjectLockConfiguration, ObjectLockState, ObjectMetadata, ObjectVersionRecord, PartNumber,
     StorageUsage, Timestamp, UploadId, UploadedPart, VersionId, VersioningState, WriteOrigin,
@@ -19,9 +19,9 @@ use crate::keys::{
 };
 use crate::schema::{
     BUCKET_COUNT, BUCKET_NAMES, BUCKET_USAGE, BUCKETS, CLEANUP, COUNTERS, LIFECYCLE_RULES,
-    LOGICAL_BYTES, MULTIPART, MULTIPART_BYTES, MULTIPART_ORDER, MUTATION_EVENTS, NULL_VERSIONS,
-    OBJECT_COUNT, OBJECT_LOCKS, OBJECTS, PARTS, PHYSICAL_BYTES, VERSION_BYTES, VERSION_COUNT,
-    VERSION_ORDER, VERSIONS, initialize_schema,
+    LOGICAL_BYTES, MULTIPART, MULTIPART_BYTES, MULTIPART_COMPLETIONS, MULTIPART_ORDER,
+    MUTATION_EVENTS, NULL_VERSIONS, OBJECT_COUNT, OBJECT_LOCKS, OBJECTS, PARTS, PHYSICAL_BYTES,
+    VERSION_BYTES, VERSION_COUNT, VERSION_ORDER, VERSIONS, initialize_schema,
 };
 use crate::tx::{
     current_version_read, decode_optional, read_counter, read_encoded, record_matches,
@@ -875,12 +875,12 @@ impl MetadataRepository for RedbMetadataRepository {
         .await?
     }
 
-    async fn begin_multipart_completion(
+    async fn claim_multipart_completion(
         &self,
         id: UploadId,
         object_id: ObjectId,
     ) -> Result<MultipartUpload, MetadataError> {
-        self.command(MetadataCommand::BeginMultipartCompletion {
+        self.command(MetadataCommand::ClaimMultipartCompletion {
             upload_id: id,
             object_id,
         })
@@ -888,14 +888,37 @@ impl MetadataRepository for RedbMetadataRepository {
         .into_multipart_upload()
     }
 
-    async fn finish_multipart_upload(
+    async fn complete_multipart_upload(
         &self,
         id: UploadId,
-    ) -> Result<MultipartCleanupResult, MetadataError> {
-        self.command(MetadataCommand::FinishMultipartUpload { upload_id: id })
-            .await?
-            .into_multipart_cleanup()
+        metadata: &ObjectMetadata,
+        manifest: &Checksum,
+    ) -> Result<MultipartCommitResult, MetadataError> {
+        self.command(MetadataCommand::CompleteMultipartUpload {
+            upload_id: id,
+            metadata: Box::new(metadata.clone()),
+            manifest: manifest.clone(),
+        })
+        .await?
+        .into_multipart_commit()
     }
+
+    async fn get_multipart_completion(
+        &self,
+        id: UploadId,
+    ) -> Result<Option<MultipartCompletion>, MetadataError> {
+        let db = Arc::clone(&self.database);
+        tokio::task::spawn_blocking(move || {
+            read_encoded(
+                &db,
+                MULTIPART_COMPLETIONS,
+                id.as_uuid().as_bytes().as_slice(),
+                "read multipart completion",
+            )
+        })
+        .await?
+    }
+
     async fn abort_multipart_upload(
         &self,
         id: UploadId,
@@ -2367,7 +2390,7 @@ mod tests {
 
         let committed = object(bucket.id, "big.bin", 8);
         catalog
-            .begin_multipart_completion(upload.id, committed.id)
+            .claim_multipart_completion(upload.id, committed.id)
             .await
             .expect("begin completion");
 
@@ -2380,38 +2403,308 @@ mod tests {
         );
     }
 
-    /// An upload whose completion was interrupted has to be recoverable, or a
-    /// crash mid-commit would leave the object permanently unreachable.
-    #[tokio::test]
-    async fn an_interrupted_completion_is_recoverable() {
-        let (_directory, catalog, bucket) = catalog_with_bucket("multipart").await;
+    /// A catalog with an upload of two parts, and the object they assemble.
+    async fn with_upload(
+        versioning: VersioningState,
+    ) -> (
+        tempfile::TempDir,
+        RedbMetadataRepository,
+        MultipartUpload,
+        ObjectMetadata,
+    ) {
+        let (directory, catalog, bucket) = catalog_with_bucket("multipart").await;
+        if versioning != VersioningState::Disabled {
+            catalog
+                .set_bucket_versioning(bucket.id, versioning)
+                .await
+                .expect("versioning");
+        }
         let upload = upload(bucket.id, "big.bin");
         catalog
             .create_multipart_upload(&upload)
             .await
             .expect("create");
-        catalog
-            .put_multipart_part(&part(upload.id, 1, 8))
+        for number in [1, 2] {
+            catalog
+                .put_multipart_part(&part(upload.id, number, 8))
+                .await
+                .expect("put part");
+        }
+        let assembled = object(bucket.id, "big.bin", 16);
+        (directory, catalog, upload, assembled)
+    }
+
+    fn manifest() -> Checksum {
+        Checksum::sha256([7; 32])
+    }
+
+    /// Everything a completion changes is visible after one commit: the version,
+    /// the upload being gone, its parts awaiting cleanup, and the saved result.
+    #[tokio::test]
+    async fn a_completion_settles_the_upload_in_the_commit_that_publishes_it() {
+        let (_directory, catalog, upload, assembled) = with_upload(VersioningState::Disabled).await;
+        let parts = catalog
+            .list_multipart_parts(upload.id, None, 10)
             .await
-            .expect("put part");
-        let committed = object(bucket.id, "big.bin", 8);
+            .expect("parts");
         catalog
-            .begin_multipart_completion(upload.id, committed.id)
+            .claim_multipart_completion(upload.id, assembled.id)
             .await
-            .expect("begin completion");
+            .expect("claim");
+
+        let before = catalog.transactions_committed();
+        let commit = catalog
+            .complete_multipart_upload(upload.id, &assembled, &manifest())
+            .await
+            .expect("complete");
+        assert_eq!(catalog.transactions_committed() - before, 1);
+
+        assert_eq!(commit.parts, parts);
+        assert!(commit.replaced.is_empty());
+        assert_eq!(
+            catalog
+                .get_object(upload.bucket_id, &upload.key)
+                .await
+                .expect("read"),
+            Some(assembled.clone())
+        );
+        assert_eq!(
+            catalog.get_multipart_upload(upload.id).await.expect("read"),
+            None
+        );
+        let mut queued = catalog.pending_cleanup(10).await.expect("cleanup");
+        queued.sort_unstable();
+        let mut expected: Vec<_> = parts.iter().map(|part| part.object_id).collect();
+        expected.sort_unstable();
+        assert_eq!(queued, expected, "the parts and nothing else");
+        let usage = catalog.storage_usage().await.expect("usage");
+        assert_eq!((usage.object_count, usage.bytes_used), (1, 16));
+        assert_eq!(
+            catalog.bucket_usage().await.expect("usage")[&upload.bucket_id].multipart_bytes,
+            0
+        );
+        assert_eq!(
+            catalog
+                .get_multipart_completion(upload.id)
+                .await
+                .expect("read"),
+            Some(MultipartCompletion {
+                upload_id: upload.id,
+                manifest: manifest(),
+                metadata: assembled,
+            })
+        );
+    }
+
+    /// Only the attempt that holds the claim can publish. One that was replaced
+    /// must change nothing, however late its commit arrives.
+    #[tokio::test]
+    async fn only_the_attempt_that_holds_the_claim_can_publish() {
+        let (_directory, catalog, upload, first) = with_upload(VersioningState::Disabled).await;
+        let refused = |result| matches!(result, Err(MetadataError::MultipartStateConflict));
+
+        assert!(
+            refused(
+                catalog
+                    .complete_multipart_upload(upload.id, &first, &manifest())
+                    .await
+            ),
+            "nothing was claimed"
+        );
+
+        catalog
+            .claim_multipart_completion(upload.id, first.id)
+            .await
+            .expect("first claim");
+        let second = object(upload.bucket_id, "big.bin", 16);
+        catalog
+            .claim_multipart_completion(upload.id, second.id)
+            .await
+            .expect("second claim replaces the first");
+        assert!(refused(
+            catalog
+                .complete_multipart_upload(upload.id, &first, &manifest())
+                .await
+        ));
+        assert_eq!(
+            catalog
+                .get_object(upload.bucket_id, &upload.key)
+                .await
+                .expect("read"),
+            None
+        );
+
+        let mut elsewhere = second.clone();
+        elsewhere.key = ObjectKey::new("other.bin").expect("key");
+        assert!(
+            refused(
+                catalog
+                    .complete_multipart_upload(upload.id, &elsewhere, &manifest())
+                    .await
+            ),
+            "the claim is for the key the upload was created for"
+        );
+
+        catalog
+            .complete_multipart_upload(upload.id, &second, &manifest())
+            .await
+            .expect("the current claim publishes");
+        assert!(
+            matches!(
+                catalog
+                    .complete_multipart_upload(upload.id, &second, &manifest())
+                    .await,
+                Err(MetadataError::MultipartUploadNotFound)
+            ),
+            "and only once"
+        );
+    }
+
+    /// A refusal halfway through must not leave the upload half settled.
+    #[tokio::test]
+    async fn a_completion_over_quota_leaves_the_upload_as_it_was() {
+        let (_directory, catalog, upload, assembled) = with_upload(VersioningState::Disabled).await;
+        catalog
+            .set_bucket_quota(
+                upload.bucket_id,
+                BucketQuota {
+                    bytes: ByteQuota::Limit(20),
+                    objects: ObjectCountQuota::Unlimited,
+                },
+            )
+            .await
+            .expect("quota");
+        catalog
+            .claim_multipart_completion(upload.id, assembled.id)
+            .await
+            .expect("claim");
+        assert!(matches!(
+            catalog
+                .complete_multipart_upload(upload.id, &assembled, &manifest())
+                .await,
+            Err(MetadataError::QuotaExceeded)
+        ));
+        assert_eq!(
+            catalog
+                .list_multipart_parts(upload.id, None, 10)
+                .await
+                .expect("the upload still has its parts")
+                .len(),
+            2
+        );
+        assert!(catalog.pending_cleanup(10).await.expect("read").is_empty());
+        assert_eq!(
+            catalog
+                .get_multipart_completion(upload.id)
+                .await
+                .expect("read"),
+            None
+        );
+    }
+
+    /// Results are dropped once they are older than the retention, by the
+    /// completions that come after them.
+    #[tokio::test]
+    async fn a_later_completion_drops_expired_results() {
+        let (_directory, catalog, bucket) = catalog_with_bucket("multipart").await;
+        let start = Timestamp::from_unix_seconds(1_700_000_000).expect("timestamp");
+        let after = |duration| start.checked_add(duration).expect("timestamp");
+        let hour = record_store_core::SignedDuration::from_hours(1);
+        let mut uploads = Vec::new();
+        for completed_at in [
+            start,
+            after(hour),
+            after(MULTIPART_COMPLETION_RETENTION + hour),
+        ] {
+            let upload = upload(bucket.id, "big.bin");
+            catalog
+                .create_multipart_upload(&upload)
+                .await
+                .expect("create");
+            let mut assembled = object(bucket.id, "big.bin", 0);
+            assembled.created_at = completed_at;
+            catalog
+                .claim_multipart_completion(upload.id, assembled.id)
+                .await
+                .expect("claim");
+            catalog
+                .complete_multipart_upload(upload.id, &assembled, &manifest())
+                .await
+                .expect("complete");
+            uploads.push(upload.id);
+        }
+
+        let mut kept = Vec::new();
+        for id in uploads {
+            kept.push(catalog.get_multipart_completion(id).await.expect("read"));
+        }
+        assert!(kept[0].is_none(), "a day and an hour old");
+        let second = kept[1].as_ref().expect("exactly a day old");
+        assert!(second.expired_at(after(MULTIPART_COMPLETION_RETENTION + hour)));
+        assert!(!second.expired_at(after(MULTIPART_COMPLETION_RETENTION)));
+        assert!(kept[2].is_some());
+    }
+
+    /// An upload whose completion was cut off before the commit goes back to
+    /// being active, parts and all, so that it can be completed again.
+    #[tokio::test]
+    async fn an_interrupted_completion_is_recoverable() {
+        let (_directory, catalog, upload, assembled) = with_upload(VersioningState::Disabled).await;
+        catalog
+            .claim_multipart_completion(upload.id, assembled.id)
+            .await
+            .expect("claim");
 
         let recovered = catalog
             .recover_multipart_completions()
             .await
             .expect("recover");
-        assert!(
-            !recovered.parts.is_empty()
-                || catalog
-                    .get_multipart_upload(upload.id)
-                    .await
-                    .expect("read")
-                    .is_some(),
-            "an interrupted completion must leave something to recover: {recovered:?}"
+        assert!(recovered.parts.is_empty(), "{recovered:?}");
+        assert_eq!(
+            catalog
+                .get_multipart_upload(upload.id)
+                .await
+                .expect("read")
+                .expect("the upload is still there")
+                .state,
+            MultipartUploadState::Active
+        );
+    }
+
+    /// Releases that published the object and removed the upload in two commits
+    /// could stop in between. If the key was then overwritten, the object is no
+    /// longer current, and resetting the upload would let it be completed again.
+    #[tokio::test]
+    async fn recovery_finishes_an_upload_whose_object_is_no_longer_current() {
+        let (_directory, catalog, upload, assembled) = with_upload(VersioningState::Enabled).await;
+        catalog
+            .command(MetadataCommand::BeginMultipartCompletion {
+                upload_id: upload.id,
+                object_id: assembled.id,
+            })
+            .await
+            .expect("begin");
+        catalog
+            .put_object(&assembled, None, WriteOrigin::MultipartCompletion)
+            .await
+            .expect("publish");
+        catalog
+            .put_object(
+                &object(upload.bucket_id, "big.bin", 3),
+                None,
+                WriteOrigin::Direct,
+            )
+            .await
+            .expect("overwrite");
+
+        let recovered = catalog
+            .recover_multipart_completions()
+            .await
+            .expect("recover");
+        assert_eq!(recovered.parts.len(), 2);
+        assert_eq!(
+            catalog.get_multipart_upload(upload.id).await.expect("read"),
+            None
         );
     }
 

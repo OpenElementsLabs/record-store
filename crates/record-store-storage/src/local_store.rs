@@ -9,16 +9,14 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use md5::Md5;
 use record_store_core::{
-    BucketId, ByteRange, Checksum, CoreError, ETag, MultipartUploadState, ObjectId, ObjectKey,
+    BucketId, ByteRange, Checksum, DurabilityProfile, MultipartUploadState, ObjectId, ObjectKey,
     ObjectMetadata, ObjectVersionRecord, PayloadFormat, RangeRequest, ResolvedByteRange, Timestamp,
-    UploadedPart, VersionId, WriteOrigin,
+    UploadId, UploadedPart, VersionId,
 };
 use record_store_metadata::{
     DeleteObjectResult, MetadataError, MetadataRepository, NewDeleteMarker,
 };
-use sha2::Digest;
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
@@ -47,6 +45,7 @@ pub struct LocalFilesystemStore {
     pub(crate) layout: StorageLayout,
     pub(crate) metadata: Arc<dyn MetadataRepository>,
     pub(crate) key_locks: KeyLockRegistry,
+    pub(crate) upload_locks: UploadLocks,
     pub(crate) encryption: Option<ObjectEncryption>,
     #[cfg(test)]
     pub(crate) publication_faults: crate::test_support::PublicationFaults,
@@ -90,6 +89,7 @@ impl LocalFilesystemStore {
             layout,
             metadata,
             key_locks: Arc::new(Mutex::new(HashMap::new())),
+            upload_locks: UploadLocks::default(),
             encryption,
             #[cfg(test)]
             publication_faults: Default::default(),
@@ -137,6 +137,7 @@ impl LocalFilesystemStore {
             layout,
             metadata,
             key_locks: Arc::new(Mutex::new(HashMap::new())),
+            upload_locks: UploadLocks::default(),
             encryption,
             #[cfg(test)]
             publication_faults: Default::default(),
@@ -368,6 +369,34 @@ impl LocalFilesystemStore {
         }
     }
 
+    /// Writes a payload to its staging file and makes the bytes durable there.
+    async fn stage_payload(
+        &self,
+        object_id: ObjectId,
+        body: &mut UploadStream,
+    ) -> Result<(TemporaryFileGuard, WrittenPayload), StorageError> {
+        let temporary_path = self.layout.temporary_path(object_id);
+        let staged = TemporaryFileGuard::new(temporary_path.clone());
+        let mut temporary_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .await
+            .map_err(|source| filesystem("create upload temporary file", source))?;
+        let written = self
+            .write_payload(&mut temporary_file, object_id, body)
+            .await?;
+        temporary_file
+            .flush()
+            .await
+            .map_err(|source| filesystem("flush upload", source))?;
+        temporary_file
+            .sync_all()
+            .await
+            .map_err(|source| filesystem("synchronize upload", source))?;
+        Ok((staged, written))
+    }
+
     /// Opens a payload for streaming, checking what can be checked up front.
     ///
     /// `expected_checksum` is the digest committed metadata records for these
@@ -501,32 +530,11 @@ impl ObjectStore for LocalFilesystemStore {
             return Err(StorageError::BucketNotFound);
         }
 
-        let object_id = request.object_id.unwrap_or_default();
+        let object_id = ObjectId::new();
         let key_lock = self.key_lock(request.bucket_id, &request.key)?;
-        let temporary_path = self.layout.temporary_path(object_id);
-        let staged = TemporaryFileGuard::new(temporary_path.clone());
-        let mut temporary_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)
-            .await
-            .map_err(|source| filesystem("create upload temporary file", source))?;
-
-        let written = self
-            .write_payload(&mut temporary_file, object_id, &mut request.body)
-            .await?;
-
-        if let Err(source) = temporary_file.flush().await {
-            return Err(filesystem("flush upload", source));
-        }
-        if let Err(source) = temporary_file.sync_all().await {
-            return Err(filesystem("synchronize upload", source));
-        }
-        drop(temporary_file);
+        let (staged, written) = self.stage_payload(object_id, &mut request.body).await?;
 
         let actual_checksum = written.checksum;
-        let calculated_etag = written.etag;
-        let etag = request.protocol_etag.unwrap_or(calculated_etag);
         if let Some(expected) = request.expected_checksum
             && expected != actual_checksum
         {
@@ -556,8 +564,8 @@ impl ObjectStore for LocalFilesystemStore {
             size: written.size,
             checksum: actual_checksum,
             payload_format: written.payload_format,
-            durability: record_store_core::DurabilityProfile::Single,
-            etag,
+            durability: DurabilityProfile::Single,
+            etag: written.etag,
             content_type: request.content_type,
             custom_metadata: request.custom_metadata,
             created_at: now,
@@ -666,63 +674,14 @@ impl ObjectStore for LocalFilesystemStore {
         &self,
         request: CompleteMultipartRequest,
     ) -> Result<PutObjectResult, StorageError> {
-        if request.parts.is_empty() {
-            return Err(StorageError::InvalidRequest(CoreError::InvalidPartNumber(
-                "completion manifest must not be empty".into(),
-            )));
-        }
-        let persisted = self
-            .metadata
-            .get_multipart_upload(request.upload.id)
-            .await?
-            .ok_or(StorageError::ObjectNotFound)?;
-        if persisted.bucket_id != request.upload.bucket_id || persisted.key != request.upload.key {
-            return Err(StorageError::ObjectNotFound);
-        }
-        let object_id = match persisted.state {
-            MultipartUploadState::Active => {
-                let object_id = ObjectId::new();
-                self.metadata
-                    .begin_multipart_completion(persisted.id, object_id)
-                    .await?;
-                object_id
-            }
-            MultipartUploadState::Completing { object_id } => object_id,
+        let _turn = self.upload_locks.acquire(request.upload.id).await?;
+        let claim = match claim_completion(self.metadata.as_ref(), request).await? {
+            CompletionStart::Completed(result) => return Ok(result),
+            CompletionStart::Claimed(claim) => claim,
         };
-        if let Some(metadata) = self
-            .metadata
-            .get_object(persisted.bucket_id, &persisted.key)
-            .await?
-            .filter(|metadata| metadata.id == object_id)
-        {
-            let cleanup = self.metadata.finish_multipart_upload(persisted.id).await?;
-            for part in cleanup.parts {
-                self.remove_queued_payload_id(part.object_id).await;
-            }
-            return Ok(PutObjectResult { metadata });
-        }
-        let mut multipart_md5 = Md5::new();
-        for part in &request.parts {
-            let digest = hex::decode(part.etag.as_str()).map_err(|_| {
-                StorageError::InvalidRequest(CoreError::InvalidETag(
-                    "multipart part ETag is not an MD5 digest".into(),
-                ))
-            })?;
-            if digest.len() != 16 {
-                return Err(StorageError::InvalidRequest(CoreError::InvalidETag(
-                    "multipart part ETag is not an MD5 digest".into(),
-                )));
-            }
-            multipart_md5.update(digest);
-        }
-        let protocol_etag = ETag::new(format!(
-            "{}-{}",
-            hex::encode(multipart_md5.finalize()),
-            request.parts.len()
-        ))?;
-        let parts = request.parts.clone();
+        let key_lock = self.key_lock(claim.upload.bucket_id, &claim.upload.key)?;
         let part_store = self.clone();
-        let body = stream::iter(parts)
+        let body = stream::iter(claim.parts.clone())
             .then(move |part| {
                 let part_store = part_store.clone();
                 async move {
@@ -744,31 +703,54 @@ impl ObjectStore for LocalFilesystemStore {
                 }
             })
             .try_flatten();
-        let result = self
-            .put(PutObjectRequest {
-                bucket_id: persisted.bucket_id,
-                key: persisted.key,
-                content_type: persisted.content_type,
-                custom_metadata: persisted.custom_metadata,
-                expected_checksum: None,
-                object_id: Some(object_id),
-                protocol_etag: Some(protocol_etag),
-                // The lock captured when the upload was created, not whatever
-                // the bucket default says now: a multipart upload can outlive a
-                // change to that default, and the caller was told the terms at
-                // initiation.
-                object_lock: persisted.object_lock,
-                // The event this commit owes is a completion, not an ordinary
-                // upload, and the catalog has no other way to tell.
-                origin: WriteOrigin::MultipartCompletion,
-                body: upload_stream(body),
-            })
+        let (staged, written) = self
+            .stage_payload(claim.object_id, &mut upload_stream(body))
             .await?;
-        let cleanup = self.metadata.finish_multipart_upload(persisted.id).await?;
-        for part in cleanup.parts {
+        let published = self
+            .publish_payload(
+                staged,
+                PublicationRecord {
+                    object_id: claim.object_id,
+                    bucket_id: Some(claim.upload.bucket_id),
+                    key: Some(claim.upload.key.clone()),
+                },
+            )
+            .await?;
+        let metadata = claim.object(
+            written.size,
+            written.checksum,
+            written.payload_format,
+            DurabilityProfile::Single,
+        );
+
+        let publication_guard = key_lock.write().await;
+        let commit = match self
+            .metadata
+            .complete_multipart_upload(claim.upload.id, &metadata, &claim.manifest)
+            .await
+        {
+            Ok(commit) => commit,
+            Err(error) => {
+                self.abandon_payload(published, &error).await;
+                return Err(StorageError::Metadata(error));
+            }
+        };
+        self.confirm_payload(published).await;
+        for previous in &commit.replaced {
+            self.remove_queued_payload(previous).await;
+        }
+        // Nobody reads parts through the key, so readers need not wait for them.
+        drop(publication_guard);
+        for part in &commit.parts {
             self.remove_queued_payload_id(part.object_id).await;
         }
-        Ok(result)
+        Ok(PutObjectResult { metadata })
+    }
+
+    async fn abort_multipart(&self, id: UploadId) -> Result<(), StorageError> {
+        let _turn = self.upload_locks.acquire(id).await?;
+        self.metadata.abort_multipart_upload(id).await?;
+        Ok(())
     }
 
     async fn get(&self, request: GetObjectRequest) -> Result<GetObjectResult, StorageError> {
@@ -999,7 +981,7 @@ impl ObjectStore for LocalFilesystemStore {
 #[cfg(test)]
 mod tests {
     use futures_util::TryStreamExt;
-    use record_store_core::{ByteRange, Checksum, ObjectKey};
+    use record_store_core::{ByteRange, Checksum, ObjectKey, WriteOrigin};
 
     use super::*;
     use crate::test_support::{open, put, store};
@@ -1107,8 +1089,6 @@ mod tests {
                 content_type: None,
                 custom_metadata: Default::default(),
                 expected_checksum: Some(Checksum::sha256([0_u8; 32])),
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: crate::upload_stream(futures_util::stream::once(async move { Ok(body) })),

@@ -1,8 +1,9 @@
 //! Durable single-node metadata catalog.
 
 use record_store_core::{
-    BucketId, DeleteMarker, MultipartUpload, ObjectId, ObjectKey, ObjectLockState, ObjectMetadata,
-    ObjectVersionRecord, UploadId, UploadedPart, VersionId,
+    BucketId, Checksum, DeleteMarker, MultipartUpload, ObjectId, ObjectKey, ObjectLockState,
+    ObjectMetadata, ObjectVersionRecord, SignedDuration, Timestamp, UploadId, UploadedPart,
+    VersionId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,43 @@ pub struct DeleteVersionResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultipartCleanupResult {
     pub parts: Vec<UploadedPart>,
+}
+
+/// What publishing a completed multipart upload made unreachable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCommitResult {
+    /// Versions the completed object replaced.
+    pub replaced: Vec<ObjectMetadata>,
+    /// Parts of the upload, which the completed object no longer needs.
+    pub parts: Vec<UploadedPart>,
+}
+
+/// How long the result of a completed multipart upload can be asked for again.
+pub const MULTIPART_COMPLETION_RETENTION: SignedDuration = SignedDuration::from_hours(24);
+
+/// The result of a completed multipart upload, kept so that a retry gets it too.
+///
+/// It is a record of what was answered and not of what is stored: the version
+/// may have been overwritten or deleted since, and it keeps no payload alive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCompletion {
+    /// The upload that was completed.
+    pub upload_id: UploadId,
+    /// Digest of the part list it was completed with.
+    pub manifest: Checksum,
+    /// The version the completion published.
+    pub metadata: ObjectMetadata,
+}
+
+impl MultipartCompletion {
+    /// Whether the result is too old to be given out at `now`.
+    #[must_use]
+    pub fn expired_at(&self, now: Timestamp) -> bool {
+        self.metadata
+            .created_at
+            .checked_add(MULTIPART_COMPLETION_RETENTION)
+            .is_some_and(|end| end <= now)
+    }
 }
 
 /// One version that Object Lock currently holds a record for.

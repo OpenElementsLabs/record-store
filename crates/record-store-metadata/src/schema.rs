@@ -27,6 +27,16 @@ pub(crate) const MULTIPART: TableDefinition<&[u8], &[u8]> = TableDefinition::new
 pub(crate) const MULTIPART_ORDER: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("multipart_order.v1");
 pub(crate) const PARTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("multipart_parts.v1");
+/// Results of completed multipart uploads, by upload, for clients that retry.
+///
+/// Added without a new schema version: a release that does not know the table
+/// ignores it and serves the rest of the catalog as before. All it loses is the
+/// answer to a retry, which is no reason to refuse the catalog.
+pub(crate) const MULTIPART_COMPLETIONS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("multipart_completions.v1");
+/// The same results in completion order, which is the order they expire in.
+pub(crate) const MULTIPART_COMPLETION_ORDER: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("multipart_completion_order.v1");
 pub(crate) const CLEANUP: TableDefinition<&[u8], u8> = TableDefinition::new("payload_cleanup.v1");
 pub(crate) const BUCKET_USAGE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("bucket_usage.v1");
@@ -101,6 +111,8 @@ pub(crate) fn initialize_schema(database: &Database) -> Result<(), MetadataError
         MULTIPART,
         MULTIPART_ORDER,
         PARTS,
+        MULTIPART_COMPLETIONS,
+        MULTIPART_COMPLETION_ORDER,
         BUCKET_USAGE,
         LIFECYCLE_RULES,
         OBJECT_LOCKS,

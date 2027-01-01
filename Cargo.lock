@@ -2361,7 +2361,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
- "hex",
  "md-5",
  "record-store-audit",
  "record-store-cluster",

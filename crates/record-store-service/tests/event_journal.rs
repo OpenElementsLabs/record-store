@@ -443,20 +443,24 @@ async fn multipart_completion_and_abort_keep_their_own_event_names() {
         })
         .await
         .expect("upload part");
-    fixture
-        .services
-        .objects
-        .complete_multipart(record_store_service::ServiceCompleteMultipartRequest {
-            bucket: bucket.clone(),
-            key: ObjectKey::new("big.bin").expect("key"),
-            upload_id: upload.id,
-            manifest: vec![record_store_core::CompletedPart {
-                number: part.number,
-                etag: part.etag,
-            }],
-        })
-        .await
-        .expect("complete");
+    // The second request is a client that did not get the first answer. It is
+    // answered, and nothing has happened that a subscriber should hear about.
+    for attempt in ["complete", "retry"] {
+        fixture
+            .services
+            .objects
+            .complete_multipart(record_store_service::ServiceCompleteMultipartRequest {
+                bucket: bucket.clone(),
+                key: ObjectKey::new("big.bin").expect("key"),
+                upload_id: upload.id,
+                manifest: vec![record_store_core::CompletedPart {
+                    number: part.number,
+                    etag: part.etag.clone(),
+                }],
+            })
+            .await
+            .expect(attempt);
+    }
 
     let aborted = fixture
         .services
@@ -483,8 +487,12 @@ async fn multipart_completion_and_abort_keep_their_own_event_names() {
 
     pump(&fixture).run_once().await.expect("drain");
     let names = delivered(&fixture).await;
-    assert!(
-        names.contains(&StorageEventType::MultipartCompleted),
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| **name == StorageEventType::MultipartCompleted)
+            .count(),
+        1,
         "{names:?}"
     );
     assert!(
