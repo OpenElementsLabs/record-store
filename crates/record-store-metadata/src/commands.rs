@@ -1,8 +1,8 @@
 //! Durable single-node metadata catalog.
 
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, CorsConfiguration, DeleteMarker, LifecycleRule,
-    LifecycleRuleId, MultipartUpload, MultipartUploadState, ObjectId, ObjectKey,
+    Bucket, BucketId, BucketName, BucketQuota, Checksum, CorsConfiguration, DeleteMarker,
+    LifecycleRule, LifecycleRuleId, MultipartUpload, MultipartUploadState, ObjectId, ObjectKey,
     ObjectLockConfiguration, ObjectLockState, ObjectMetadata, ObjectVersionRecord,
     StorageEventType, Timestamp, UploadId, UploadedPart, VersionId, VersioningState, WriteOrigin,
 };
@@ -10,18 +10,23 @@ use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{backend, counter_error};
-use crate::keys::{bucket_key, multipart_order_key, object_key, part_key};
+use crate::keys::{
+    bucket_key, completion_order_key, completion_order_prefix, multipart_order_key, object_key,
+    part_key,
+};
 use crate::schema::{
     BUCKET_COUNT, BUCKET_NAMES, BUCKET_USAGE, BUCKETS, CLEANUP, LIFECYCLE_RULES, LOGICAL_BYTES,
-    MARKERS, MULTIPART, MULTIPART_BYTES, MULTIPART_ORDER, OBJECT_COUNT, OBJECTS, PARTS,
-    PHYSICAL_BYTES, VERSION_BYTES, VERSION_COUNT, VERSIONS,
+    MARKERS, MULTIPART, MULTIPART_BYTES, MULTIPART_COMPLETION_ORDER, MULTIPART_COMPLETIONS,
+    MULTIPART_ORDER, OBJECT_COUNT, OBJECTS, PARTS, PHYSICAL_BYTES, VERSION_BYTES, VERSION_COUNT,
+    VERSIONS,
 };
 use crate::tx::{
     LockRelease, adjust_counter, as_object, clear_null, current_version, enforce_deletable,
-    has_multipart, insert_version, journal_event, latest_version, list_parts_tx, observe_clock,
-    prune_mutation_events_tx, publish_current, queue_cleanup, read_bucket, read_bucket_usage,
-    read_object_lock, read_tx, record_matches, remove_current, remove_object_lock, remove_version,
-    set_null, take_null, update_bucket_tx, write_bucket_usage, write_object_lock,
+    has_multipart, insert_version, journal_event, key_holds_payload, latest_version, list_parts_tx,
+    observe_clock, prune_mutation_events_tx, publish_current, queue_cleanup, read_bucket,
+    read_bucket_usage, read_object_lock, read_tx, record_matches, remove_current,
+    remove_object_lock, remove_version, set_null, take_null, update_bucket_tx, write_bucket_usage,
+    write_object_lock,
 };
 use crate::types::BucketUsage;
 use crate::*;
@@ -173,7 +178,37 @@ pub enum MetadataCommand {
         /// Part to publish.
         part: Box<UploadedPart>,
     },
+    /// Claim a multipart upload for one completion attempt.
+    ///
+    /// The claim names the payload the attempt is going to publish, and nothing
+    /// else can be published for the upload while it stands. Claiming again
+    /// replaces the claim of an attempt that failed or was cut off: from then on
+    /// that attempt can no longer commit, however far it had got.
+    ClaimMultipartCompletion {
+        /// Upload identifier.
+        upload_id: UploadId,
+        /// Payload this attempt, and no other, will publish.
+        object_id: ObjectId,
+    },
+    /// Publish the object a claimed completion assembled, and settle the upload.
+    ///
+    /// The version, the removal of the upload, the cleanup its parts need and
+    /// the result a retry will be given are one transaction. In two, a failure
+    /// between them left an upload that looked unfinished and could be published
+    /// a second time over a version that already existed.
+    CompleteMultipartUpload {
+        /// Upload identifier.
+        upload_id: UploadId,
+        /// Object to publish. Its payload is the one the attempt claimed.
+        metadata: Box<ObjectMetadata>,
+        /// Digest of the part list the object was assembled from.
+        manifest: Checksum,
+    },
     /// Mark a multipart upload as completing under a preallocated payload.
+    ///
+    /// No longer issued: [`MetadataCommand::ClaimMultipartCompletion`] took its
+    /// place. It stays, unchanged, because a consensus log written by an earlier
+    /// release may still hold one, and every member has to apply it alike.
     BeginMultipartCompletion {
         /// Upload identifier.
         upload_id: UploadId,
@@ -181,6 +216,11 @@ pub enum MetadataCommand {
         object_id: ObjectId,
     },
     /// Remove multipart state after a successful completion.
+    ///
+    /// No longer issued, and kept for the same reason as
+    /// [`MetadataCommand::BeginMultipartCompletion`]:
+    /// [`MetadataCommand::CompleteMultipartUpload`] does this in the transaction
+    /// that publishes the object.
     FinishMultipartUpload {
         /// Upload identifier.
         upload_id: UploadId,
@@ -238,6 +278,8 @@ impl MetadataCommand {
             Self::ObserveClock { .. } => "observe_clock",
             Self::CreateMultipartUpload { .. } => "create_multipart_upload",
             Self::PutMultipartPart { .. } => "put_multipart_part",
+            Self::ClaimMultipartCompletion { .. } => "claim_multipart_completion",
+            Self::CompleteMultipartUpload { .. } => "complete_multipart_upload",
             Self::BeginMultipartCompletion { .. } => "begin_multipart_completion",
             Self::FinishMultipartUpload { .. } => "finish_multipart_upload",
             Self::AbortMultipartUpload { .. } => "abort_multipart_upload",
@@ -275,6 +317,8 @@ pub enum MetadataOutcome {
     ReplacedPart(Option<Box<UploadedPart>>),
     /// Multipart state removed by completion, abort, or recovery.
     MultipartCleanup(MultipartCleanupResult),
+    /// What publishing a completed multipart upload made unreachable.
+    MultipartCommit(MultipartCommitResult),
 }
 
 pub(crate) fn unexpected(expected: &'static str) -> MetadataError {
@@ -346,6 +390,14 @@ impl MetadataOutcome {
         match self {
             Self::MultipartCleanup(result) => Ok(result),
             _ => Err(unexpected("multipart cleanup")),
+        }
+    }
+
+    /// Returns what publishing a completed multipart upload made unreachable.
+    pub fn into_multipart_commit(self) -> Result<MultipartCommitResult, MetadataError> {
+        match self {
+            Self::MultipartCommit(result) => Ok(result),
+            _ => Err(unexpected("multipart commit")),
         }
     }
 }
@@ -476,6 +528,19 @@ pub fn apply_command_tx(
         }
         MetadataCommand::PutMultipartPart { part } => Ok(MetadataOutcome::ReplacedPart(
             put_multipart_part_tx(write, &part)?.map(Box::new),
+        )),
+        MetadataCommand::ClaimMultipartCompletion {
+            upload_id,
+            object_id,
+        } => Ok(MetadataOutcome::MultipartUpload(Box::new(
+            claim_multipart_completion_tx(write, upload_id, object_id)?,
+        ))),
+        MetadataCommand::CompleteMultipartUpload {
+            upload_id,
+            metadata,
+            manifest,
+        } => Ok(MetadataOutcome::MultipartCommit(
+            complete_multipart_upload_tx(write, upload_id, &metadata, manifest)?,
         )),
         MetadataCommand::BeginMultipartCompletion {
             upload_id,
@@ -1142,6 +1207,125 @@ pub(crate) fn put_multipart_part_tx(
     Ok(previous)
 }
 
+pub(crate) fn claim_multipart_completion_tx(
+    write: &redb::WriteTransaction,
+    id: UploadId,
+    object_id: ObjectId,
+) -> Result<MultipartUpload, MetadataError> {
+    let mut upload: MultipartUpload = read_tx(
+        write,
+        MULTIPART,
+        id.as_uuid().as_bytes().as_slice(),
+        "read multipart",
+    )?
+    .ok_or(MetadataError::MultipartUploadNotFound)?;
+    upload.state = MultipartUploadState::Completing { object_id };
+    let bytes = serde_json::to_vec(&upload)?;
+    let mut table = write
+        .open_table(MULTIPART)
+        .map_err(|e| backend("open multipart", e))?;
+    table
+        .insert(id.as_uuid().as_bytes().as_slice(), bytes.as_slice())
+        .map_err(|e| backend("claim completion", e))?;
+    Ok(upload)
+}
+
+pub(crate) fn complete_multipart_upload_tx(
+    write: &redb::WriteTransaction,
+    id: UploadId,
+    metadata: &ObjectMetadata,
+    manifest: Checksum,
+) -> Result<MultipartCommitResult, MetadataError> {
+    let upload: MultipartUpload = read_tx(
+        write,
+        MULTIPART,
+        id.as_uuid().as_bytes().as_slice(),
+        "read multipart",
+    )?
+    .ok_or(MetadataError::MultipartUploadNotFound)?;
+    let claimed = MultipartUploadState::Completing {
+        object_id: metadata.id,
+    };
+    if upload.state != claimed
+        || upload.bucket_id != metadata.bucket_id
+        || upload.key != metadata.key
+    {
+        return Err(MetadataError::MultipartStateConflict);
+    }
+    // The lock captured when the upload was created, not whatever the bucket
+    // default says now: an upload can outlive a change to that default, and the
+    // caller was told the terms at initiation.
+    let replaced = put_object_tx(
+        write,
+        metadata,
+        upload.object_lock,
+        WriteOrigin::MultipartCompletion,
+    )?
+    .cleanup;
+    let parts = remove_multipart_tx(write, id, true, metadata.created_at)?.parts;
+    save_completion(
+        write,
+        &MultipartCompletion {
+            upload_id: id,
+            manifest,
+            metadata: metadata.clone(),
+        },
+    )?;
+    Ok(MultipartCommitResult { replaced, parts })
+}
+
+/// Expired results one completion removes at most.
+///
+/// More than the one it adds, so that a backlog shrinks, and few enough that no
+/// single completion pays for all of it.
+const MAXIMUM_EXPIRED_COMPLETIONS: usize = 64;
+
+/// Saves a completion's result and drops results that are too old to be given out.
+///
+/// Expiry is measured against the completion being saved rather than against a
+/// clock, which keeps the command deterministic.
+fn save_completion(
+    write: &redb::WriteTransaction,
+    completion: &MultipartCompletion,
+) -> Result<(), MetadataError> {
+    let completed_at = completion.metadata.created_at;
+    let mut results = write
+        .open_table(MULTIPART_COMPLETIONS)
+        .map_err(|e| backend("open multipart completions", e))?;
+    let mut order = write
+        .open_table(MULTIPART_COMPLETION_ORDER)
+        .map_err(|e| backend("open multipart completion order", e))?;
+    if let Some(cutoff) = completed_at.checked_sub(MULTIPART_COMPLETION_RETENTION) {
+        let expired: Vec<(Vec<u8>, Vec<u8>)> = order
+            .range(..completion_order_prefix(cutoff).as_slice())
+            .map_err(|e| backend("range multipart completions", e))?
+            .take(MAXIMUM_EXPIRED_COMPLETIONS)
+            .map(|entry| entry.map(|(key, id)| (key.value().to_vec(), id.value().to_vec())))
+            .collect::<Result<_, _>>()
+            .map_err(|e| backend("read multipart completion order", e))?;
+        for (key, id) in expired {
+            order
+                .remove(key.as_slice())
+                .map_err(|e| backend("expire multipart completion order", e))?;
+            results
+                .remove(id.as_slice())
+                .map_err(|e| backend("expire multipart completion", e))?;
+        }
+    }
+    let id = completion.upload_id.as_uuid().as_bytes().to_vec();
+    let bytes = serde_json::to_vec(completion)?;
+    results
+        .insert(id.as_slice(), bytes.as_slice())
+        .map_err(|e| backend("save multipart completion", e))?;
+    order
+        .insert(
+            completion_order_key(completed_at, completion.upload_id).as_slice(),
+            id.as_slice(),
+        )
+        .map_err(|e| backend("index multipart completion", e))?;
+    Ok(())
+}
+
 pub(crate) fn begin_multipart_completion_tx(
     write: &redb::WriteTransaction,
     id: UploadId,
@@ -1233,9 +1417,8 @@ pub(crate) fn remove_multipart_tx(
     for part in &parts {
         queue_cleanup(write, part.object_id)?;
     }
-    // A completion's event belongs to the version it published, which the
-    // PutObject that preceded this already journalled. Only an abort has an
-    // event of its own.
+    // A completion's event belongs to the version it published and was
+    // journalled with it. Only an abort has an event of its own.
     if !require_completing {
         journal_event(
             write,
@@ -1272,9 +1455,11 @@ pub(crate) fn recover_multipart_completions_tx(
         let MultipartUploadState::Completing { object_id } = upload.state else {
             continue;
         };
-        let key = object_key(upload.bucket_id, &upload.key);
-        let committed = read_tx::<ObjectMetadata>(write, OBJECTS, &key, "read current object")?
-            .is_some_and(|metadata| metadata.id == object_id);
+        // Releases before the single-transaction commit could stop between
+        // publishing the object and removing the upload. The key may have been
+        // overwritten since, so every version counts and not just the current
+        // one: an upload reset to active here would be completed a second time.
+        let committed = key_holds_payload(write, upload.bucket_id, &upload.key, object_id)?;
         if committed {
             // A completing upload is finished, not aborted, so this path
             // journals nothing and needs no timestamp of its own.
@@ -1374,6 +1559,8 @@ mod tests {
         let bucket_record = bucket("deterministic");
         let first_object = object(bucket_record.id, "alpha", 10);
         let second_object = object(bucket_record.id, "beta", 20);
+        let upload_record = upload(bucket_record.id, "gamma");
+        let assembled = object(bucket_record.id, "gamma", 30);
         let marker = NewDeleteMarker::generate();
         let commands = vec![
             MetadataCommand::CreateBucket {
@@ -1401,6 +1588,21 @@ mod tests {
                 bucket_id: bucket_record.id,
                 key: first_object.key.clone(),
                 marker,
+            },
+            MetadataCommand::CreateMultipartUpload {
+                upload: Box::new(upload_record.clone()),
+            },
+            MetadataCommand::PutMultipartPart {
+                part: Box::new(part(upload_record.id, 1, 30)),
+            },
+            MetadataCommand::ClaimMultipartCompletion {
+                upload_id: upload_record.id,
+                object_id: assembled.id,
+            },
+            MetadataCommand::CompleteMultipartUpload {
+                upload_id: upload_record.id,
+                metadata: Box::new(assembled),
+                manifest: Checksum::sha256([7; 32]),
             },
         ];
 
@@ -1540,6 +1742,21 @@ mod tests {
                 "put_object",
             ),
             (
+                MetadataCommand::ClaimMultipartCompletion {
+                    upload_id: UploadId::new(),
+                    object_id: ObjectId::new(),
+                },
+                "claim_multipart_completion",
+            ),
+            (
+                MetadataCommand::CompleteMultipartUpload {
+                    upload_id: UploadId::new(),
+                    metadata: Box::new(object(bucket_record.id, "a", 1)),
+                    manifest: Checksum::sha256([7; 32]),
+                },
+                "complete_multipart_upload",
+            ),
+            (
                 MetadataCommand::RecoverMultipartCompletions,
                 "recover_multipart_completions",
             ),
@@ -1576,6 +1793,15 @@ mod tests {
                 key: ObjectKey::new("a").expect("key"),
                 marker: NewDeleteMarker::generate(),
             },
+            MetadataCommand::ClaimMultipartCompletion {
+                upload_id: UploadId::new(),
+                object_id: ObjectId::new(),
+            },
+            MetadataCommand::CompleteMultipartUpload {
+                upload_id: UploadId::new(),
+                metadata: Box::new(object(bucket_record.id, "a", 1)),
+                manifest: Checksum::sha256([7; 32]),
+            },
             MetadataCommand::RecoverMultipartCompletions,
         ];
         for command in commands {
@@ -1583,6 +1809,7 @@ mod tests {
             let encoded = serde_json::to_vec(&command).expect("serialise");
             let decoded: MetadataCommand = serde_json::from_slice(&encoded).expect("deserialise");
             assert_eq!(decoded.name(), name);
+            assert_eq!(decoded, command);
         }
     }
 
@@ -1666,10 +1893,10 @@ mod tests {
         ));
     }
 
-    /// Multipart completion is two-phase so a crash between the phases can be
-    /// recovered. Both phases and the recovery sweep are exercised here.
+    /// Earlier releases completed an upload in two phases, and a consensus log
+    /// written by one may still hold them. They have to keep applying as they did.
     #[tokio::test]
-    async fn a_multipart_upload_completes_through_its_two_phases() {
+    async fn a_log_that_completes_an_upload_in_two_phases_still_applies() {
         let (_directory, db) = database().await;
         let bucket_record = bucket("multipart");
         let upload_record = upload(bucket_record.id, "big.bin");

@@ -17,7 +17,8 @@ use http_body_util::BodyExt;
 use record_store_auth::{Authorizer, SigningCredentialProvider};
 use record_store_auth::{CredentialManager, SigningSecret};
 use record_store_core::{
-    BucketId, ObjectKey, ObjectMetadata, OrganizationId, Timestamp, UploadedPart, WriteOrigin,
+    BucketId, ObjectKey, ObjectMetadata, OrganizationId, Timestamp, UploadId, UploadedPart,
+    WriteOrigin,
 };
 use record_store_metadata::RedbMetadataRepository;
 use record_store_metadata::{DeleteObjectResult, MetadataRepository};
@@ -436,8 +437,6 @@ impl OverwriteBeforeRead {
                 content_type: None,
                 custom_metadata: Default::default(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(futures_util::stream::once(async move {
@@ -480,6 +479,10 @@ impl ObjectStore for OverwriteBeforeRead {
         request: CompleteMultipartRequest,
     ) -> Result<PutObjectResult, StorageError> {
         self.inner.complete_multipart(request).await
+    }
+
+    async fn abort_multipart(&self, id: UploadId) -> Result<(), StorageError> {
+        self.inner.abort_multipart(id).await
     }
 
     async fn head(&self, request: HeadObjectRequest) -> Result<ObjectMetadata, StorageError> {

@@ -74,8 +74,6 @@ impl ObjectService {
                 content_type,
                 custom_metadata,
                 expected_checksum: Some(source.metadata.checksum),
-                object_id: None,
-                protocol_etag: None,
                 // A copy is a new version in the destination bucket, so it is
                 // born under the lock the request names or, failing that, that
                 // bucket's default, like any other write. The source version's

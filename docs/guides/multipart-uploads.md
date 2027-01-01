@@ -74,6 +74,22 @@ assemble bytes in an order the client did not upload.
 Each entry's `ETag` must match the part Record Store stored. A mismatch is
 `InvalidPart` — the client is describing a part that does not exist.
 
+#### Retrying a completion
+
+If you get no answer, because of a timeout or a dropped connection, send the same
+request again. An upload is completed only once:
+
+| When the retry arrives | Answer |
+| --- | --- |
+| The first completion is still running | The retry waits and gets the same result |
+| The upload was completed in the last 24 hours | The result of that completion: the same `ETag` and version ID |
+| The upload was completed with a different part list | `InvalidPart` |
+| The upload was completed more than 24 hours ago | `NoSuchUpload` |
+
+The result describes the version that the completion created, even if the key has been
+overwritten or deleted since. A retry never brings that version back or changes the
+current one.
+
 ### Abort
 
 ```bash
@@ -82,6 +98,10 @@ aws --endpoint-url https://storage.example.com s3api abort-multipart-upload \
 ```
 
 Aborting releases the parts and the storage they occupy.
+
+An abort that arrives while the upload is being completed waits for the completion. If
+the completion succeeds, the object stays and the abort returns `NoSuchUpload`, because
+there is no upload left to abort. If it fails, the abort goes ahead.
 
 ## Inspecting uploads in flight
 
@@ -104,9 +124,10 @@ timer.
 
 ## Crash safety
 
-Completion has a durable "completing" state and startup reconciliation. If the process
-dies between beginning a completion and publishing the object, the next startup
-resolves it rather than leaving the upload stuck or the object half-visible.
+The object becomes visible, the upload disappears and its result is saved in a single
+commit. If the process dies before that commit, the next startup removes the unfinished
+file, and the upload can be completed again with the parts it has. If it dies after, the
+object is there and a retry gets its result.
 
 ## Presigned part uploads
 

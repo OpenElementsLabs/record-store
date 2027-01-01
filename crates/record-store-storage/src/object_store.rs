@@ -1,7 +1,7 @@
 //! Streaming object storage boundary and local filesystem implementation.
 
 use async_trait::async_trait;
-use record_store_core::{ObjectMetadata, UploadedPart};
+use record_store_core::{ObjectMetadata, UploadId, UploadedPart};
 use record_store_metadata::DeleteObjectResult;
 use tokio_util::sync::CancellationToken;
 
@@ -20,10 +20,22 @@ pub trait ObjectStore: Send + Sync {
     ) -> Result<UploadedPart, StorageError>;
 
     /// Streams durable parts into one atomically published logical object.
+    ///
+    /// An upload is published once. A request that finds a completion in progress
+    /// waits for it, and a request for an upload already completed with the same
+    /// parts gets that completion's result, whatever has happened to the key
+    /// since.
     async fn complete_multipart(
         &self,
         request: CompleteMultipartRequest,
     ) -> Result<PutObjectResult, StorageError>;
+
+    /// Discards an upload, leaving its parts queued for cleanup.
+    ///
+    /// A completion in progress goes first. If it succeeds there is no upload left
+    /// to abort, and this fails with
+    /// [`MultipartUploadNotFound`](record_store_metadata::MetadataError::MultipartUploadNotFound).
+    async fn abort_multipart(&self, id: UploadId) -> Result<(), StorageError>;
 
     /// Opens a lazy stream for an object or object range.
     async fn get(&self, request: GetObjectRequest) -> Result<GetObjectResult, StorageError>;

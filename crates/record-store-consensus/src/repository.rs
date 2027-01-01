@@ -14,9 +14,9 @@ use record_store_cluster::{
     PlacementPage, RaftNodeId, ReplicaTask, TaskPage, Tombstone,
 };
 use record_store_core::{
-    Bucket, BucketId, BucketName, BucketQuota, ClusterOperationId, CorsConfiguration, JoinTokenId,
-    LifecycleRule, LifecycleRuleId, MultipartUpload, MutationEvent, NodeCredentialId, NodeId,
-    ObjectId, ObjectKey, ObjectLockConfiguration, ObjectLockState, ObjectMetadata,
+    Bucket, BucketId, BucketName, BucketQuota, Checksum, ClusterOperationId, CorsConfiguration,
+    JoinTokenId, LifecycleRule, LifecycleRuleId, MultipartUpload, MutationEvent, NodeCredentialId,
+    NodeId, ObjectId, ObjectKey, ObjectLockConfiguration, ObjectLockState, ObjectMetadata,
     ObjectVersionRecord, PartNumber, ReplicaTaskId, StorageUsage, Timestamp, UploadId,
     UploadedPart, VersionId, VersioningState, WriteOrigin,
 };
@@ -24,8 +24,8 @@ use record_store_metadata::{
     DeleteObjectResult, DeleteVersionResult, ListMultipartUploadsRequest,
     ListObjectVersionsRequest, ListObjectsRequest, LockRelease, LockedVersionPage, MetadataCommand,
     MetadataError, MetadataOutcome, MetadataRepository, MultipartCleanupResult,
-    MultipartUploadPage, NewDeleteMarker, ObjectCommitResult, ObjectMetadataPage,
-    ObjectVersionPage, PayloadReferencePage,
+    MultipartCommitResult, MultipartCompletion, MultipartUploadPage, NewDeleteMarker,
+    ObjectCommitResult, ObjectMetadataPage, ObjectVersionPage, PayloadReferencePage,
 };
 
 use crate::{
@@ -362,12 +362,12 @@ impl MetadataRepository for ReplicatedMetadataRepository {
         self.local.list_multipart_uploads(request).await
     }
 
-    async fn begin_multipart_completion(
+    async fn claim_multipart_completion(
         &self,
         id: UploadId,
         object_id: ObjectId,
     ) -> Result<MultipartUpload, MetadataError> {
-        self.propose(MetadataCommand::BeginMultipartCompletion {
+        self.propose(MetadataCommand::ClaimMultipartCompletion {
             upload_id: id,
             object_id,
         })
@@ -375,13 +375,27 @@ impl MetadataRepository for ReplicatedMetadataRepository {
         .into_multipart_upload()
     }
 
-    async fn finish_multipart_upload(
+    async fn complete_multipart_upload(
         &self,
         id: UploadId,
-    ) -> Result<MultipartCleanupResult, MetadataError> {
-        self.propose(MetadataCommand::FinishMultipartUpload { upload_id: id })
-            .await?
-            .into_multipart_cleanup()
+        metadata: &ObjectMetadata,
+        manifest: &Checksum,
+    ) -> Result<MultipartCommitResult, MetadataError> {
+        self.propose(MetadataCommand::CompleteMultipartUpload {
+            upload_id: id,
+            metadata: Box::new(metadata.clone()),
+            manifest: manifest.clone(),
+        })
+        .await?
+        .into_multipart_commit()
+    }
+
+    async fn get_multipart_completion(
+        &self,
+        id: UploadId,
+    ) -> Result<Option<MultipartCompletion>, MetadataError> {
+        self.barrier().await?;
+        self.local.get_multipart_completion(id).await
     }
 
     async fn abort_multipart_upload(

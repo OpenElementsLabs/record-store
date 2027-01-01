@@ -5,9 +5,8 @@ use std::{collections::BTreeMap, io, pin::Pin};
 use bytes::Bytes;
 use futures_core::Stream;
 use record_store_core::{
-    BucketId, Checksum, ETag, MultipartUpload, ObjectId, ObjectKey, ObjectLockState,
-    ObjectMetadata, PartNumber, RangeRequest, ResolvedByteRange, UploadId, UploadedPart, VersionId,
-    WriteOrigin,
+    BucketId, Checksum, MultipartUpload, ObjectId, ObjectKey, ObjectLockState, ObjectMetadata,
+    PartNumber, RangeRequest, ResolvedByteRange, UploadId, UploadedPart, VersionId, WriteOrigin,
 };
 use record_store_metadata::LockRelease;
 
@@ -39,10 +38,6 @@ pub struct PutObjectRequest {
     pub custom_metadata: BTreeMap<String, String>,
     /// Optional checksum supplied by the caller for end-to-end validation.
     pub expected_checksum: Option<Checksum>,
-    /// Preallocated payload identifier used by crash-recoverable multipart completion.
-    pub object_id: Option<ObjectId>,
-    /// Protocol ETag override kept independent from the strong checksum.
-    pub protocol_etag: Option<ETag>,
     /// Object Lock state the committed version is born with.
     ///
     /// It travels with the payload so that the retention is published in the

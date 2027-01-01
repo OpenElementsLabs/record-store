@@ -1629,6 +1629,97 @@ mod tests {
         );
     }
 
+    /// What a client sees when it repeats a completion it got no answer to, after
+    /// somebody else has written the key: the version it created, and no effect on
+    /// the one that replaced it.
+    #[tokio::test]
+    async fn a_repeated_completion_gets_the_first_answer_and_changes_nothing() {
+        let (_directory, application, _credentials) = test_router().await;
+        make_bucket(&application, "photos").await;
+        let initiated = send(
+            &application,
+            Method::POST,
+            "/photos/big.bin?uploads",
+            b"",
+            &[],
+        )
+        .await;
+        let document = body_text(initiated).await;
+        let upload = format!(
+            "/photos/big.bin?uploadId={}",
+            xml_value(&document, "UploadId").expect("upload id")
+        );
+        let part = send(
+            &application,
+            Method::PUT,
+            &format!("{upload}&partNumber=1"),
+            b"assembled",
+            &[],
+        )
+        .await;
+        let etag = response_header(&part, "etag").expect("etag");
+        let manifest = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+            etag.trim_matches('"')
+        );
+
+        let completed = send(
+            &application,
+            Method::POST,
+            &upload,
+            manifest.as_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(completed.status(), StatusCode::OK);
+        let completed = body_text(completed).await;
+        put(&application, "photos", "big.bin", b"overwrite").await;
+
+        let repeated = send(
+            &application,
+            Method::POST,
+            &upload,
+            manifest.as_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(repeated.status(), StatusCode::OK);
+        let repeated = body_text(repeated).await;
+        for element in ["ETag", "VersionId"] {
+            assert!(xml_value(&completed, element).is_some(), "{completed}");
+            assert_eq!(
+                xml_value(&repeated, element),
+                xml_value(&completed, element)
+            );
+        }
+
+        let other_parts = send(
+            &application,
+            Method::POST,
+            &upload,
+            manifest
+                .replace("<PartNumber>1<", "<PartNumber>2<")
+                .as_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(other_parts.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            xml_value(&body_text(other_parts).await, "Code"),
+            Some("InvalidPart")
+        );
+
+        let aborted = send(&application, Method::DELETE, &upload, b"", &[]).await;
+        assert_eq!(aborted.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            xml_value(&body_text(aborted).await, "Code"),
+            Some("NoSuchUpload")
+        );
+
+        let object = send(&application, Method::GET, "/photos/big.bin", b"", &[]).await;
+        assert_eq!(body_bytes(object).await, b"overwrite");
+    }
+
     /// A manifest naming a part that was never uploaded must not commit a
     /// partial object; the client would believe it stored bytes it did not.
     #[tokio::test]

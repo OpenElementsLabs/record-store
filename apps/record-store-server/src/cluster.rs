@@ -1639,8 +1639,6 @@ mod tests {
                 content_type: Some("text/plain".into()),
                 custom_metadata: BTreeMap::new(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(stream::once(async {
@@ -1777,8 +1775,6 @@ mod tests {
                 content_type: None,
                 custom_metadata: BTreeMap::new(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(stream::once(async {
@@ -1833,8 +1829,6 @@ mod tests {
                 content_type: None,
                 custom_metadata: BTreeMap::new(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(stream::once(async {
@@ -1945,8 +1939,6 @@ mod tests {
                 content_type: Some("text/plain".into()),
                 custom_metadata: BTreeMap::new(),
                 expected_checksum: None,
-                object_id: None,
-                protocol_etag: None,
                 object_lock: None,
                 origin: WriteOrigin::Direct,
                 body: upload_stream(stream::once(async {

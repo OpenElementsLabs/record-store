@@ -10,26 +10,25 @@
 use std::sync::Arc;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
-use md5::{Digest as _, Md5};
 use record_store_cluster::{
     ClusterCommand, ObjectPlacementRequest, PayloadPlacement, Replica, ReplicaState,
     ReplicaTaskKind, ReplicaTaskPriority,
 };
 use record_store_consensus::ClusterWrite;
 use record_store_core::{
-    CoreError, DurabilityProfile, ETag, MultipartUploadState, ObjectId, ObjectMetadata,
-    ObjectVersionRecord, PayloadFormat, ReplicationProfile, Timestamp, UploadedPart, VersionId,
-    WriteOrigin,
+    CoreError, DurabilityProfile, MultipartUploadState, ObjectId, ObjectMetadata,
+    ObjectVersionRecord, PayloadFormat, ReplicationProfile, Timestamp, UploadId, UploadedPart,
+    VersionId,
 };
 use record_store_metadata::{
-    DeleteObjectResult, MetadataCommand, MetadataError, NewDeleteMarker, ObjectCommitResult,
+    DeleteObjectResult, MetadataCommand, MetadataError, MetadataOutcome, NewDeleteMarker,
 };
 use record_store_storage::{
-    CompleteMultipartRequest, DeleteObjectRequest, DeleteObjectVersionRequest, GetObjectRequest,
-    GetObjectResult, GetObjectVersionRequest, HeadObjectRequest, ObjectStore,
+    CompleteMultipartRequest, CompletionStart, DeleteObjectRequest, DeleteObjectVersionRequest,
+    GetObjectRequest, GetObjectResult, GetObjectVersionRequest, HeadObjectRequest, ObjectStore,
     PutMultipartPartRequest, PutObjectRequest, PutObjectResult, StorageError, StorageInspection,
-    StorageRepairRequest, StorageRepairResult, StorageStatus, UploadStream, VerifyObjectRequest,
-    upload_stream,
+    StorageRepairRequest, StorageRepairResult, StorageStatus, UploadLocks, UploadStream,
+    VerifyObjectRequest, claim_completion, completed_multipart, upload_stream,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -94,13 +93,20 @@ enum CommitResolution {
 pub struct DistributedObjectStore {
     context: Arc<ClusterContext>,
     settings: DistributedSettings,
+    /// Orders completions and aborts that reach this node. Between nodes the
+    /// claim in the replicated catalog decides which attempt may publish.
+    upload_locks: UploadLocks,
 }
 
 impl DistributedObjectStore {
     /// Creates the store for one node.
     #[must_use]
-    pub const fn new(context: Arc<ClusterContext>, settings: DistributedSettings) -> Self {
-        Self { context, settings }
+    pub fn new(context: Arc<ClusterContext>, settings: DistributedSettings) -> Self {
+        Self {
+            context,
+            settings,
+            upload_locks: UploadLocks::default(),
+        }
     }
 
     /// Returns the shared cluster context.
@@ -206,20 +212,15 @@ impl DistributedObjectStore {
         Ok((outcome, placement))
     }
 
-    /// Commits object metadata and replica placement in one atomic write.
-    async fn commit_object(
+    /// Commits the command that publishes a payload together with its replica
+    /// placement, in one atomic write.
+    async fn commit_payload(
         &self,
-        metadata: &ObjectMetadata,
-        object_lock: Option<record_store_core::ObjectLockState>,
-        origin: WriteOrigin,
+        command: MetadataCommand,
         placement: &PayloadPlacement,
-    ) -> Result<ObjectCommitResult, CommitFailure> {
+    ) -> Result<MetadataOutcome, CommitFailure> {
         let write = ClusterWrite::batch([
-            ClusterWrite::metadata(MetadataCommand::PutObject {
-                metadata: Box::new(metadata.clone()),
-                object_lock,
-                origin,
-            }),
+            ClusterWrite::metadata(command),
             ClusterWrite::cluster(ClusterCommand::PutPlacement {
                 placement: Box::new(placement.clone()),
             }),
@@ -234,7 +235,6 @@ impl DistributedObjectStore {
             .ok_or_else(|| CommitFailure::definite(StorageError::InconsistentState))?;
         first
             .into_metadata()
-            .and_then(record_store_metadata::MetadataOutcome::into_object_commit)
             .map_err(|error| CommitFailure::definite(StorageError::Metadata(error)))
     }
 
@@ -461,7 +461,7 @@ impl ObjectStore for DistributedObjectStore {
         let Some(bucket) = self.context.metadata.get_bucket(request.bucket_id).await? else {
             return Err(StorageError::BucketNotFound);
         };
-        let object_id = request.object_id.unwrap_or_default();
+        let object_id = ObjectId::new();
         let (outcome, placement) = self
             .stream_payload(bucket.storage_class, object_id, None, request.body)
             .await?;
@@ -494,17 +494,24 @@ impl ObjectStore for DistributedObjectStore {
                 )
                 .map_err(StorageError::InvalidRequest)?,
             ),
-            etag: request.protocol_etag.unwrap_or(outcome.etag),
+            etag: outcome.etag,
             content_type: request.content_type,
             custom_metadata: request.custom_metadata,
             created_at: now,
             modified_at: now,
         };
         let commit = match self
-            .commit_object(&metadata, request.object_lock, request.origin, &placement)
+            .commit_payload(
+                MetadataCommand::PutObject {
+                    metadata: Box::new(metadata.clone()),
+                    object_lock: request.object_lock,
+                    origin: request.origin,
+                },
+                &placement,
+            )
             .await
         {
-            Ok(commit) => commit,
+            Ok(outcome) => outcome.into_object_commit()?,
             Err(failure) => {
                 // The replicas may only be released once the commit is known not
                 // to have happened; otherwise a visible object would lose its
@@ -624,72 +631,13 @@ impl ObjectStore for DistributedObjectStore {
         &self,
         request: CompleteMultipartRequest,
     ) -> Result<PutObjectResult, StorageError> {
-        if request.parts.is_empty() {
-            return Err(StorageError::InvalidRequest(CoreError::InvalidPartNumber(
-                "completion manifest must not be empty".into(),
-            )));
-        }
-        let persisted = self
-            .context
-            .metadata
-            .get_multipart_upload(request.upload.id)
-            .await?
-            .ok_or(StorageError::ObjectNotFound)?;
-        if persisted.bucket_id != request.upload.bucket_id || persisted.key != request.upload.key {
-            return Err(StorageError::ObjectNotFound);
-        }
-        // The preallocated payload identifier is what makes completion
-        // crash-recoverable: a retry after a failure reuses it instead of
-        // creating a second object.
-        let object_id = match persisted.state {
-            MultipartUploadState::Active => {
-                let object_id = ObjectId::new();
-                self.context
-                    .metadata
-                    .begin_multipart_completion(persisted.id, object_id)
-                    .await?;
-                object_id
-            }
-            MultipartUploadState::Completing { object_id } => object_id,
+        let _turn = self.upload_locks.acquire(request.upload.id).await?;
+        let metadata_store = self.context.metadata.as_ref();
+        let claim = match claim_completion(metadata_store, request).await? {
+            CompletionStart::Completed(result) => return Ok(result),
+            CompletionStart::Claimed(claim) => claim,
         };
-        if let Some(metadata) = self
-            .context
-            .metadata
-            .get_object(persisted.bucket_id, &persisted.key)
-            .await?
-            .filter(|metadata| metadata.id == object_id)
-        {
-            let cleanup = self
-                .context
-                .metadata
-                .finish_multipart_upload(persisted.id)
-                .await?;
-            for part in cleanup.parts {
-                self.retire_payload(part.object_id).await;
-            }
-            return Ok(PutObjectResult { metadata });
-        }
-
-        let mut multipart_md5 = Md5::new();
-        for part in &request.parts {
-            let digest = hex::decode(part.etag.as_str()).map_err(|_| {
-                StorageError::InvalidRequest(CoreError::InvalidETag(
-                    "multipart part ETag is not an MD5 digest".into(),
-                ))
-            })?;
-            if digest.len() != 16 {
-                return Err(StorageError::InvalidRequest(CoreError::InvalidETag(
-                    "multipart part ETag is not an MD5 digest".into(),
-                )));
-            }
-            multipart_md5.update(digest);
-        }
-        let protocol_etag = ETag::new(format!(
-            "{}-{}",
-            hex::encode(multipart_md5.finalize()),
-            request.parts.len()
-        ))?;
-        let total: u64 = request
+        let total: u64 = claim
             .parts
             .iter()
             .try_fold(0_u64, |sum, part| sum.checked_add(part.size))
@@ -701,10 +649,12 @@ impl ObjectStore for DistributedObjectStore {
 
         // Resolved before the part stream is built: awaiting after it is
         // constructed confuses inference for the boxed async-trait future.
-        let storage_class = self.context.storage_class_for(persisted.bucket_id).await?;
+        let storage_class = self
+            .context
+            .storage_class_for(claim.upload.bucket_id)
+            .await?;
         let context = Arc::clone(&self.context);
-        let parts = request.parts.clone();
-        let body = stream::iter(parts)
+        let body = stream::iter(claim.parts.clone())
             .then(move |part| {
                 let context = Arc::clone(&context);
                 async move {
@@ -724,18 +674,18 @@ impl ObjectStore for DistributedObjectStore {
             .try_flatten();
 
         let (outcome, placement) = self
-            .stream_payload(storage_class, object_id, Some(total), upload_stream(body))
+            .stream_payload(
+                storage_class,
+                claim.object_id,
+                Some(total),
+                upload_stream(body),
+            )
             .await?;
-        let now = Timestamp::now();
-        let metadata = ObjectMetadata {
-            id: object_id,
-            bucket_id: persisted.bucket_id,
-            key: persisted.key,
-            version_id: VersionId::new(),
-            size: outcome.size,
-            checksum: outcome.checksum.clone(),
-            payload_format: self.settings.payload_format,
-            durability: DurabilityProfile::Replicated(
+        let metadata = claim.object(
+            outcome.size,
+            outcome.checksum.clone(),
+            self.settings.payload_format,
+            DurabilityProfile::Replicated(
                 ReplicationProfile::new(
                     placement.desired_replicas,
                     placement
@@ -744,50 +694,62 @@ impl ObjectStore for DistributedObjectStore {
                 )
                 .map_err(StorageError::InvalidRequest)?,
             ),
-            etag: protocol_etag,
-            content_type: persisted.content_type,
-            custom_metadata: persisted.custom_metadata,
-            created_at: now,
-            modified_at: now,
-        };
+        );
         let commit = match self
-            .commit_object(
-                &metadata,
-                persisted.object_lock,
-                WriteOrigin::MultipartCompletion,
+            .commit_payload(
+                MetadataCommand::CompleteMultipartUpload {
+                    upload_id: claim.upload.id,
+                    metadata: Box::new(metadata.clone()),
+                    manifest: claim.manifest.clone(),
+                },
                 &placement,
             )
             .await
         {
-            Ok(commit) => commit,
+            Ok(outcome) => outcome.into_multipart_commit()?,
             Err(failure) => {
-                match self
-                    .resolve_failed_commit(object_id, &outcome.durable_devices, failure)
+                let error = match self
+                    .resolve_failed_commit(claim.object_id, &outcome.durable_devices, failure)
                     .await
                 {
-                    CommitResolution::Committed => {
-                        // The completion is committed and the object is visible.
-                        // The upload's own cleanup is idempotent and is retried
-                        // by multipart recovery rather than forced here.
-                        return Ok(PutObjectResult { metadata });
-                    }
+                    // The completion is committed, upload and all. The payloads
+                    // it replaced were named only in the lost response; they are
+                    // queued for cleanup and retired from there.
+                    CommitResolution::Committed => return Ok(PutObjectResult { metadata }),
                     CommitResolution::NotCommitted(error) | CommitResolution::Unresolved(error) => {
-                        return Err(error);
+                        error
                     }
+                };
+                // Another node may have completed the upload in the meantime, and
+                // then this request has the same answer as that one.
+                if matches!(
+                    error,
+                    StorageError::Metadata(MetadataError::MultipartUploadNotFound)
+                ) {
+                    return completed_multipart(
+                        metadata_store,
+                        claim.upload.bucket_id,
+                        &claim.upload.key,
+                        claim.upload.id,
+                        &claim.manifest,
+                    )
+                    .await;
                 }
+                return Err(error);
             }
         };
-        self.retire_payloads(&commit.cleanup).await;
+        self.retire_payloads(&commit.replaced).await;
         self.queue_replication_gap(&placement).await;
-        let cleanup = self
-            .context
-            .metadata
-            .finish_multipart_upload(persisted.id)
-            .await?;
-        for part in cleanup.parts {
+        for part in &commit.parts {
             self.retire_payload(part.object_id).await;
         }
         Ok(PutObjectResult { metadata })
+    }
+
+    async fn abort_multipart(&self, id: UploadId) -> Result<(), StorageError> {
+        let _turn = self.upload_locks.acquire(id).await?;
+        self.context.metadata.abort_multipart_upload(id).await?;
+        Ok(())
     }
 
     async fn get(&self, request: GetObjectRequest) -> Result<GetObjectResult, StorageError> {
@@ -1058,6 +1020,7 @@ mod tests {
     use record_store_storage::{
         DeviceStore, LocalFilesystemStore, ReplicaStore, WriteReplicaRequest, upload_stream,
     };
+    use sha2::Digest as _;
 
     use super::*;
 
