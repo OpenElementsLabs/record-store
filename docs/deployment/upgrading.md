@@ -56,8 +56,9 @@ record-store status --endpoint http://127.0.0.1:7601
     `backup-metadata`, which copies no payloads. Take the backup in step 3 with the
     **new** image, as shown. Taking it reads the stopped 0.1.3 data directory without
     changing it, and the backup restores into a directory 0.1.3 serves again, which
-    is the rollback below. The first start migrates the metadata schema from 4 to 6,
-    after which 0.1.3 cannot open the directory.
+    is the rollback below. The first start migrates the metadata schema from 4 to 6.
+    After that 0.1.3 cannot open the directory: it exits with a panic inside its
+    database library (`internal error: entered unreachable code`) and changes nothing.
 
 !!! warning "Upgrading from 0.1.2 or earlier"
     Upgrade to 0.1.3 first and start it once: it converts every database to the file
@@ -95,7 +96,7 @@ moving to, and to be able to move back to what you had. See
 ```bash
 # Confirm what you are about to run before you run it
 docker run --rm --entrypoint record-store \
-  ghcr.io/openelementslabs/record-store:0.3.0 --version
+  ghcr.io/openelementslabs/record-store:0.4.0 --version
 ```
 
 Check the digest and the checksums before you deploy — see
@@ -113,11 +114,13 @@ docker stop --time 40 record-store
 docker run -d --name record-store ... ghcr.io/openelementslabs/record-store:<previous>
 ```
 
-If the metadata schema changed, the old binary will refuse to open it. 0.1.3 does
-this by exiting with a panic inside its database library (`internal error: entered
-unreachable code`) rather than a schema message; the data directory is left
-unchanged. Then the path is a full restore of the pre-upgrade backup, with the new
-image's CLI, into an empty directory:
+This works when both versions use the same metadata schema, as 0.3 and 0.4 do. Writes
+made since the upgrade are kept. It applies to standalone deployments only.
+
+If the metadata schema changed, the old binary refuses to open the data and leaves it
+unchanged. The changelog says when a release changes it. Then the path is a full restore
+of the pre-upgrade backup, with the new image's CLI, into an empty directory. Writes made
+since the upgrade are lost:
 
 ```bash
 # Move the whole data directory aside rather than deleting it
