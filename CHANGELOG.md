@@ -9,15 +9,42 @@ publishes, so keep it factual and written for the people upgrading.
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
+A minor release that fixes several ways an upload could be lost or damaged: completing a
+multipart upload twice, repairing storage while clients upload, and disk or database
+errors at the wrong moment. It also closes a permission gap for auditors. The metadata
+schema is unchanged, and 0.3.0 can still open the data.
+
+One known security problem is still open. Read **Known issues** before you expose a
+deployment to the internet.
+
 ### Upgrading
 
+- **From 0.3.0, replace the image or binary.** Nothing is migrated on first start, and a
+  standalone deployment moves back to 0.3.0 by the same swap. From an older release,
+  upgrade through each minor release in turn and start each one once.
+- **If you run the binary directly, check the working directory for a `.env` file.** The
+  server and the CLI now read one; see **Added**. The container image and the systemd
+  unit turn this off.
 - **Clustered deployments restart every member together.** The internal protocol
   moves to major version 2 because metadata consensus now runs on openraft 0.10,
   whose messages differ from 0.9's. A member on this release refuses peers on an
   older one, and the other way round, so a rolling upgrade is not possible: stop
   every member, replace the binary or image, then start them all. The consensus
   log, vote, applied position and snapshots on disk are read unchanged; nothing is
-  migrated. Standalone deployments are not affected.
+  migrated. Moving a cluster back to 0.3.0 is not supported, because its log can contain
+  commands that 0.3.0 does not know. Standalone deployments are not affected.
+
+### Known issues
+
+- **Requests without credentials can use up the server's memory**
+  ([GHSA-3xw2-8qg4-c52p](https://github.com/OpenElementsLabs/record-store/security/advisories/GHSA-3xw2-8qg4-c52p),
+  high severity). Every rejected request is written to the audit log, and the queue in
+  front of it has no limit. 0.3.0 and earlier have the same problem. Until a release
+  fixes it, limit request rates and concurrent connections per client at the
+  [reverse proxy](docs/deployment/reverse-proxy.md) in front of the S3 API, and keep the
+  management API off public networks.
 
 ### Changed
 
@@ -35,15 +62,21 @@ publishes, so keep it factual and written for the people upgrading.
 - **The console image runs on Node.js 24 again**, the version the console is
   tested with in CI and the one the documentation names. Its base image had been
   moved to Node.js 26 by an automated update.
-- **The server image's build stage uses the `rust:1.97.1` image**, the release
-  `rust-toolchain.toml` pins. The binaries were already compiled with 1.97.1, but
-  the image named a newer release and downloaded 1.97.1 on every build.
+- **The binaries are built with Rust 1.101.0**, up from 1.97.1. The server image's build
+  stage now uses the release that `rust-toolchain.toml` pins. Before, the image named a
+  newer one and downloaded the pinned release on every build.
+- **The embedded database library moves from `redb` 4 to 5.** Database files keep their
+  format, and 0.3.0 can still open them.
 
 ### Added
 
 - **`record-store version` names the compiler that built the binary**, on a new
   `rustc` line (and a `rustc` field with `--json`). The server's startup log line
   carries it too.
+- **Settings can come from a `.env` file** in the working directory, for local
+  development. Variables in the process environment take precedence. A malformed file, or
+  one that every user can write to, stops the start. `RECORD_STORE_DOTENV=false` turns it
+  off. See [Environment Variables](docs/reference/environment-variables.md#env-file).
 
 ### Security
 
@@ -65,6 +98,14 @@ publishes, so keep it factual and written for the people upgrading.
 - `url` moves from 2.5.8 to 2.5.9 (with `form_urlencoded` 1.2.3), closing
   RUSTSEC-2026-0592, and `quinn-udp` from 0.5.15 to 0.5.16, closing
   RUSTSEC-2026-0538. `pin-project-lite` moves from the yanked 0.2.17 to 0.2.19.
+- `rustix` moves from 1.1.4 to 1.1.6, closing RUSTSEC-2026-0486, and `pulldown-cmark`
+  from 0.13.5 to 0.13.6, closing RUSTSEC-2026-0433. Both are used only at build time and
+  are not in the binaries.
+- The console moves from Next.js 16.4.2 to 16.5.3, closing seven moderate advisories:
+  GHSA-7qx7-33qx-rqx2, GHSA-f3mh-rxg3-f5g2, GHSA-mfr8-8qww-v76h, GHSA-pc58-hwjq-p385,
+  GHSA-rhh4-g77r-r9qj, GHSA-vc7v-qv4w-wrv8 and GHSA-vvgp-ww4w-46vf. `es-toolkit` moves
+  from 1.51.0 to 1.54.0 (GHSA-mc5p-3gj7-h877, high severity), and `semver` from 7.8.5 to
+  7.8.6 (GHSA-rfgr-cjwv-66j6).
 
 ### Fixed
 
@@ -879,7 +920,8 @@ from a repository checkout.
 
 First tagged release, distributed as source.
 
-[unreleased]: https://github.com/OpenElementsLabs/record-store/compare/v0.3.0...HEAD
+[unreleased]: https://github.com/OpenElementsLabs/record-store/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/OpenElementsLabs/record-store/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/OpenElementsLabs/record-store/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/OpenElementsLabs/record-store/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/OpenElementsLabs/record-store/compare/v0.1.3...v0.2.0

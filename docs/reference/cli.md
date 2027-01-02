@@ -51,9 +51,9 @@ record-store version
 ```
 
 ```text
-record-store 0.3.0
+record-store 0.4.0
 commit 3f1c9a…
-rustc 1.97.1 (8bab26f4f 2026-07-14)
+rustc 1.101.0 (4fe83d837 2026-12-22)
 ```
 
 Names the release, the commit the binary was built from (`unknown` for a build
