@@ -72,6 +72,8 @@ pub trait ObjectStore: Send + Sync {
     async fn inspect(&self, maximum_entries: usize) -> Result<StorageInspection, StorageError>;
 
     /// Removes only positively identified unreferenced Record Store payloads when not a dry run.
+    ///
+    /// Uploads may run meanwhile: the file of one that is not settled is skipped.
     async fn repair(
         &self,
         request: StorageRepairRequest,

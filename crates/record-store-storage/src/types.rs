@@ -173,6 +173,9 @@ pub struct StorageInspection {
     pub data_payloads_scanned: u64,
     pub metadata_without_data: u64,
     pub data_without_metadata: u64,
+    /// Files whose upload is still running or was interrupted. Repair skips them,
+    /// and the next start settles those that no upload is working on.
+    pub unsettled_payloads: u64,
     pub unknown_data_entries: u64,
     pub recognized_temporary_entries: u64,
     pub unknown_temporary_entries: u64,

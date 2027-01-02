@@ -455,6 +455,13 @@ def main(gate: Gate) -> None:
             inspection_after.get("data_without_metadata") == 0 and inspection_after.get("unknown_data_entries") == 0,
             inspection_after,
         )
+        # Repair leaves these to the next start, and the last crash was followed
+        # by one, so anything still unsettled now would stay on disk for good.
+        gate.check(
+            f"{mode}: no interrupted upload is left unsettled after restart",
+            inspection_after.get("unsettled_payloads") == 0,
+            inspection_after,
+        )
         for bucket in ("committed", "versioned"):
             result = server.api("POST", f"/api/v1/verify/buckets/{bucket}")
             gate.check(f"{mode}: full integrity verification of {bucket} finds no failure", result.get("failures") == 0, result)

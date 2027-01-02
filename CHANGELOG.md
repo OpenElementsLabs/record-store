@@ -68,6 +68,16 @@ publishes, so keep it factual and written for the people upgrading.
 
 ### Fixed
 
+- **Storage repair no longer deletes the file of a running upload.** An upload's file
+  is in place shortly before its metadata is saved. `record-store storage repair
+  --apply` and the console's **Reclaim** took such a file for an orphan, and the upload
+  then succeeded for an object without its bytes. Repair now skips uploads that are not
+  finished, so it can run while clients are uploading. Files left by an interrupted
+  upload are skipped too; the next restart settles them.
+
+  Inspection and repair count the skipped files in the new field `unsettled_payloads`.
+  They are no longer part of `data_without_metadata`.
+
 - **Completing a multipart upload twice no longer loses the object.** When two
   `CompleteMultipartUpload` requests for one upload overlapped, which happens when an
   SDK retries after a timeout, both could publish the same file. In a bucket without

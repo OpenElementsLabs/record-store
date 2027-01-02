@@ -73,7 +73,7 @@ record-store storage repair --apply     # actually delete orphaned payloads
 
 !!! warning "`--apply` deletes data"
     Inspect the dry-run output before applying. Repair only removes payloads the
-    catalog no longer references, but read
+    catalog no longer references and skips uploads that are still running, but read
     [Integrity Verification](../operations/integrity-verification.md) first.
 
 ## Offline backup

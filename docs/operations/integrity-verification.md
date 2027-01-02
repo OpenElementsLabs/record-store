@@ -54,6 +54,7 @@ record-store storage inspect --endpoint https://management.example.com
 | `data_payloads_scanned` | Payload files examined |
 | `metadata_without_data` | **Metadata referencing a missing file** |
 | `data_without_metadata` | Orphaned payload files |
+| `unsettled_payloads` | Files of uploads that are still running or were interrupted. Always 0 in a cluster |
 | `unknown_data_entries` | Files in the object store that are not recognised |
 | `recognized_temporary_entries` | Expected files under `tmp/` |
 | `unknown_temporary_entries` | Unrecognised files under `tmp/` |
@@ -94,6 +95,15 @@ What it does:
 - **Removes orphaned payloads** — files no metadata references.
 - **Never removes unknown files.** A file it does not recognise is reported, not
   deleted. An unrecognised file might be someone else's, or evidence.
+- **Skips uploads that are not finished.** Their files are counted as
+  `unsettled_payloads`.
+
+You can run it while clients are uploading. It doesn't block writes and has no
+maintenance mode. If `unsettled_payloads` stays above 0 while nothing is being uploaded,
+those files were left by interrupted uploads. The next restart removes them, or keeps
+them if the upload did succeed.
+
+In a cluster, `storage repair` only reports, even with `--apply`.
 
 What it cannot do: recover a missing payload. `metadata_without_data` is not repairable
 from within the deployment — the bytes are gone, and they come back from a

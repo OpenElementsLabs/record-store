@@ -16,8 +16,14 @@ use uuid::Uuid;
 use crate::layout::{
     PublicationRecord, STORAGE_FORMAT_VERSION, StorageFormatRecord, StorageLayout,
 };
+use crate::publish::PayloadState;
 use crate::*;
 
+/// Compares the catalog with the payload files, and lists the files that nothing
+/// refers to.
+///
+/// Uploads may run meanwhile. The listed files are safe to delete all the same,
+/// because an upload that is not settled is never among them.
 pub(crate) async fn inspect_consistency(
     store: &LocalFilesystemStore,
     maximum_entries: usize,
@@ -129,12 +135,19 @@ pub(crate) async fn inspect_consistency(
                     continue;
                 }
                 report.data_payloads_scanned = report.data_payloads_scanned.saturating_add(1);
-                if !store.metadata.payload_referenced(object_id).await? {
-                    report.data_without_metadata = report.data_without_metadata.saturating_add(1);
-                    if report.orphan_payload_samples.len() < 100 {
-                        report.orphan_payload_samples.push(object_id);
+                match store.payload_state(object_id).await? {
+                    PayloadState::Referenced => {}
+                    PayloadState::Unsettled => {
+                        report.unsettled_payloads = report.unsettled_payloads.saturating_add(1);
                     }
-                    orphan_payloads.push(object_id);
+                    PayloadState::Orphaned => {
+                        report.data_without_metadata =
+                            report.data_without_metadata.saturating_add(1);
+                        if report.orphan_payload_samples.len() < 100 {
+                            report.orphan_payload_samples.push(object_id);
+                        }
+                        orphan_payloads.push(object_id);
+                    }
                 }
             }
         }
@@ -275,8 +288,8 @@ pub(crate) async fn write_publication_record(
         .await
         .map_err(|source| filesystem("create publication record", source))?;
     // Ours from here until the rename. A write or sync that fails must not
-    // leave it behind: a multipart completion retries under the same object
-    // id, and the leftover would refuse every retry until the next restart.
+    // leave it behind: a replica transfer retries under the same object id,
+    // and the leftover would refuse every retry until the next restart.
     let mut partial_cleanup = TemporaryFileGuard::new(partial.clone());
     file.write_all(&encoded)
         .await
@@ -348,8 +361,8 @@ mod tests {
     use crate::layout::PublicationRecord;
 
     /// A record that could not be published leaves nothing under its partial
-    /// name, so a retry under the same object id -- a multipart completion
-    /// reuses its reserved one -- is not refused as already existing.
+    /// name, so a retry under the same object id -- a replica transfer keeps the
+    /// one it was given -- is not refused as already existing.
     #[tokio::test]
     async fn a_failed_publication_record_leaves_no_partial_behind() {
         let directory = tempdir().expect("temporary directory");
@@ -601,12 +614,21 @@ mod tests {
 
 #[cfg(test)]
 mod consistency_tests {
-    use record_store_core::{Checksum, ObjectId};
+    use futures_util::TryStreamExt;
+    use record_store_core::{
+        Bucket, Checksum, MultipartUpload, MultipartUploadState, ObjectId, ObjectKey,
+        PayloadFormat, Timestamp, UploadId, WriteOrigin,
+    };
     use sha2::{Digest, Sha256};
+    use tokio::task::JoinHandle;
 
-    use crate::test_support::{put, store};
-    use crate::{ObjectStore, upload_stream};
-    use crate::{ReadReplicaRequest, ReplicaStore, StorageRepairRequest, WriteReplicaRequest};
+    use crate::publish::PublicationStep;
+    use crate::test_support::{metadata_of, part_request, payloads, put, records, store};
+    use crate::{
+        CompleteMultipartRequest, LocalFilesystemStore, ObjectStore, PutObjectRequest,
+        ReadReplicaRequest, ReplicaStore, StorageError, StorageRepairRequest, StorageRepairResult,
+        WriteReplicaRequest, upload_stream,
+    };
 
     fn commitment(body: &[u8]) -> (u64, Checksum) {
         let digest: [u8; 32] = Sha256::digest(body).into();
@@ -633,11 +655,238 @@ mod consistency_tests {
         assert!(report.data_payloads_scanned >= 1, "{report:?}");
     }
 
-    /// A payload written as a replica but never committed to the catalog is an
-    /// orphan. Finding it is the whole point of inspection, and a dry run must
-    /// report it without removing anything.
+    async fn repair(store: &LocalFilesystemStore, dry_run: bool) -> StorageRepairResult {
+        store
+            .repair(StorageRepairRequest {
+                maximum_entries: 100,
+                dry_run,
+            })
+            .await
+            .expect("repair")
+    }
+
+    /// Puts a file in place that nothing tracks, as releases before the recovery
+    /// records could leave behind.
+    fn abandon_file(store: &LocalFilesystemStore) -> ObjectId {
+        let object_id = ObjectId::new();
+        let path = store.layout.payload_path(object_id);
+        std::fs::create_dir_all(path.parent().expect("shard")).expect("create shard");
+        std::fs::write(path, b"abandoned").expect("write file");
+        object_id
+    }
+
+    const BODY: &[u8] = b"acknowledged bytes";
+
+    /// The requests that put a file in place before the catalog knows about it.
+    #[derive(Debug, Clone, Copy)]
+    enum Upload {
+        Object,
+        Part,
+        Completion,
+    }
+
+    /// What a finished upload says it has stored.
+    struct Stored {
+        object_id: ObjectId,
+        size: u64,
+        checksum: Checksum,
+    }
+
+    impl Upload {
+        /// Starts the upload in a task of its own and holds it at `step`.
+        async fn start_until(
+            self,
+            step: PublicationStep,
+            store: &LocalFilesystemStore,
+            bucket: &Bucket,
+        ) -> (
+            JoinHandle<Result<Stored, StorageError>>,
+            crate::test_support::Pause,
+        ) {
+            let upload = MultipartUpload {
+                id: UploadId::new(),
+                bucket_id: bucket.id,
+                key: ObjectKey::new("big.bin").expect("key"),
+                content_type: None,
+                custom_metadata: Default::default(),
+                object_lock: None,
+                initiated_at: Timestamp::now(),
+                state: MultipartUploadState::Active,
+            };
+            if !matches!(self, Self::Object) {
+                metadata_of(store)
+                    .create_multipart_upload(&upload)
+                    .await
+                    .expect("create upload");
+            }
+            let mut parts = Vec::new();
+            if matches!(self, Self::Completion) {
+                let (first, second) = BODY.split_at(7);
+                for (number, body) in [(1, first), (2, second)] {
+                    let request = part_request(upload.id, number, body);
+                    parts.push(store.put_multipart_part(request).await.expect("part"));
+                }
+            }
+
+            let pause = store.publication_faults.pause(step);
+            let bucket_id = bucket.id;
+            let store = store.clone();
+            let running = tokio::spawn(async move {
+                let metadata = match self {
+                    Self::Part => {
+                        let part = store
+                            .put_multipart_part(part_request(upload.id, 1, BODY))
+                            .await?;
+                        return Ok(Stored {
+                            object_id: part.object_id,
+                            size: part.size,
+                            checksum: part.checksum,
+                        });
+                    }
+                    Self::Object => {
+                        let request = PutObjectRequest {
+                            bucket_id,
+                            key: upload.key,
+                            content_type: None,
+                            custom_metadata: Default::default(),
+                            expected_checksum: None,
+                            object_lock: None,
+                            origin: WriteOrigin::Direct,
+                            body: stream(BODY),
+                        };
+                        store.put(request).await?.metadata
+                    }
+                    Self::Completion => {
+                        let request = CompleteMultipartRequest { upload, parts };
+                        store.complete_multipart(request).await?.metadata
+                    }
+                };
+                Ok(Stored {
+                    object_id: metadata.id,
+                    size: metadata.size,
+                    checksum: metadata.checksum,
+                })
+            });
+            pause.reached().await;
+            (running, pause)
+        }
+    }
+
+    async fn read(store: &LocalFilesystemStore, stored: Stored) -> Vec<u8> {
+        store
+            .read_replica(ReadReplicaRequest {
+                object_id: stored.object_id,
+                size: stored.size,
+                payload_format: PayloadFormat::Plaintext,
+                range: None,
+                expected_checksum: Some(stored.checksum),
+            })
+            .await
+            .expect("open what was acknowledged")
+            .body
+            .try_fold(Vec::new(), |mut buffer, chunk| async move {
+                buffer.extend_from_slice(&chunk);
+                Ok(buffer)
+            })
+            .await
+            .expect("read what was acknowledged")
+    }
+
+    /// The reported data loss: repair took the file of an upload that had not
+    /// committed yet for an abandoned one, and the upload then succeeded without
+    /// its bytes.
     #[tokio::test]
-    async fn an_uncommitted_replica_is_reported_as_an_orphan() {
+    async fn repair_skips_the_file_of_an_upload_that_is_still_running() {
+        for upload in [Upload::Object, Upload::Part, Upload::Completion] {
+            for step in [
+                PublicationStep::PayloadRenamed,
+                PublicationStep::DirectorySynchronized,
+                PublicationStep::MetadataCommitted,
+            ] {
+                let case = format!("{upload:?} at {step:?}");
+                let (directory, store, bucket) = store().await;
+                let (running, pause) = upload.start_until(step, &store, &bucket).await;
+                let abandoned = abandon_file(&store);
+
+                let before = payloads(directory.path());
+                let preview = repair(&store, true).await;
+                assert_eq!(payloads(directory.path()), before, "{case}: dry run");
+                let repaired = repair(&store, false).await;
+                assert_eq!(repaired.inspection, preview.inspection, "{case}");
+                assert_eq!(repaired.inspection.unsettled_payloads, 1, "{case}");
+                assert!(!payloads(directory.path()).contains(&abandoned), "{case}");
+
+                pause.release();
+                let stored = running.await.expect("task").expect("upload");
+                assert_eq!(read(&store, stored).await, BODY, "{case}");
+                let after = store.inspect(100).await.expect("inspect");
+                assert_eq!(after.unsettled_payloads, 0, "{case}");
+                assert_eq!(after.data_without_metadata, 0, "{case}");
+                assert_eq!(after.metadata_without_data, 0, "{case}");
+            }
+        }
+    }
+
+    /// Repair asks two questions about a file, and an upload can commit between
+    /// them. Asked in the wrong order, both answers would say that the file is
+    /// abandoned.
+    #[tokio::test]
+    async fn an_upload_that_commits_while_repair_looks_at_its_file_keeps_it() {
+        // A completion goes through the same code, but its parts are in place as
+        // well and repair might look at one of those first.
+        for upload in [Upload::Object, Upload::Part] {
+            let (directory, store, bucket) = store().await;
+            let (running, pause) = upload
+                .start_until(PublicationStep::DirectorySynchronized, &store, &bucket)
+                .await;
+            let lookup = store
+                .publication_faults
+                .pause(PublicationStep::RecordLookedUp);
+            let repairing = tokio::spawn({
+                let store = store.clone();
+                async move { repair(&store, false).await }
+            });
+            lookup.reached().await;
+            pause.release();
+            let stored = running.await.expect("task").expect("upload");
+            assert_eq!(records(directory.path()), 0, "{upload:?}: settled");
+            lookup.release();
+
+            let repaired = repairing.await.expect("task");
+            assert_eq!(repaired.removed_orphan_payloads, 0, "{upload:?}");
+            assert_eq!(read(&store, stored).await, BODY, "{upload:?}");
+        }
+    }
+
+    /// A file whose upload was cut off may belong to a commit nobody waited for.
+    /// Repair leaves it to the next start, which asks the catalog.
+    #[tokio::test]
+    async fn an_interrupted_upload_is_left_to_the_next_start() {
+        let (directory, store, bucket) = store().await;
+        let (running, _pause) = Upload::Object
+            .start_until(PublicationStep::DirectorySynchronized, &store, &bucket)
+            .await;
+        running.abort();
+        assert!(running.await.is_err_and(|error| error.is_cancelled()));
+
+        let repaired = repair(&store, false).await;
+        assert_eq!(repaired.removed_orphan_payloads, 0);
+        assert_eq!(repaired.inspection.unsettled_payloads, 1);
+        assert_eq!(payloads(directory.path()).len(), 1);
+
+        let metadata = metadata_of(&store);
+        drop(store);
+        LocalFilesystemStore::open(directory.path(), directory.path().join("tmp"), metadata)
+            .await
+            .expect("restart");
+        assert!(payloads(directory.path()).is_empty());
+        assert_eq!(records(directory.path()), 0);
+    }
+
+    /// A replica is in place before the cluster has committed where it belongs,
+    /// so until then it is not an orphan either.
+    #[tokio::test]
+    async fn a_replica_that_is_not_settled_is_not_reported_as_an_orphan() {
         let (_directory, store, _bucket) = store().await;
         let object_id = ObjectId::new();
         let body = b"orphaned bytes";
@@ -654,36 +903,11 @@ mod consistency_tests {
             .await
             .expect("write replica");
 
-        let report = store.inspect(100).await.expect("inspect");
-        assert!(
-            report.orphan_payload_samples.contains(&object_id),
-            "the uncommitted payload must be reported: {report:?}"
-        );
-
-        let dry_run = store
-            .repair(StorageRepairRequest {
-                maximum_entries: 100,
-                dry_run: true,
-            })
-            .await
-            .expect("dry run");
-        assert_eq!(dry_run.removed_orphan_payloads, 0, "{dry_run:?}");
-        assert!(dry_run.dry_run);
-
-        let applied = store
-            .repair(StorageRepairRequest {
-                maximum_entries: 100,
-                dry_run: false,
-            })
-            .await
-            .expect("repair");
-        assert_eq!(
-            applied.removed_orphan_payloads, 1,
-            "the orphan must be reclaimed: {applied:?}"
-        );
-
-        let after = store.inspect(100).await.expect("inspect");
-        assert!(after.orphan_payload_samples.is_empty(), "{after:?}");
+        let repaired = repair(&store, false).await;
+        assert_eq!(repaired.inspection.unsettled_payloads, 1);
+        assert_eq!(repaired.inspection.data_without_metadata, 0);
+        assert_eq!(repaired.removed_orphan_payloads, 0);
+        assert!(store.stat_replica(object_id).await.expect("stat").is_some());
     }
 
     /// Repair must never touch a payload the catalog still references, which is

@@ -18,6 +18,7 @@ function inspection(overrides: Partial<StorageInspection> = {}): StorageInspecti
     data_payloads_scanned: 1_200,
     metadata_without_data: 0,
     data_without_metadata: 0,
+    unsettled_payloads: 0,
     unknown_data_entries: 0,
     recognized_temporary_entries: 0,
     unknown_temporary_entries: 0,
@@ -62,6 +63,14 @@ describe('IntegrityScreen', () => {
     // Orphans are space, not lost objects, and the headline must say so.
     expect(await screen.findByText('Reclaimable storage found')).toBeTruthy();
     expect(screen.getByText(/no object depends on them/)).toBeTruthy();
+  });
+
+  it('does not offer an unfinished upload for reclaiming', async () => {
+    respond(inspection({ unsettled_payloads: 3 }));
+    renderWithProviders(<IntegrityScreen />);
+
+    expect(await screen.findByText('No inconsistencies found')).toBeTruthy();
+    expect(screen.getByText('Unfinished uploads').nextElementSibling?.textContent).toBe('3');
   });
 
   it('tells a standalone operator that a checksum cannot rebuild lost bytes', async () => {

@@ -275,8 +275,8 @@ record-store storage repair  --maximum-entries 100000 --endpoint <endpoint>
 record-store storage repair --apply --endpoint <endpoint>
 ```
 
-`repair` is **dry-run unless `--apply` is given**. It removes orphaned payloads and
-never removes files it does not recognise.
+`repair` is **dry-run unless `--apply` is given**. It removes orphaned payloads. It never
+removes files it does not recognise, and it skips uploads that are still running.
 
 ## Scripting
 

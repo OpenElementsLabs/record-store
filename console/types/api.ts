@@ -177,6 +177,8 @@ export type StorageInspection = {
   readonly data_payloads_scanned: number;
   readonly metadata_without_data: number;
   readonly data_without_metadata: number;
+  /** Files of uploads that are running or were interrupted. Repair skips them. */
+  readonly unsettled_payloads: number;
   readonly unknown_data_entries: number;
   readonly recognized_temporary_entries: number;
   readonly unknown_temporary_entries: number;
