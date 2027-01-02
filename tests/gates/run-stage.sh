@@ -13,8 +13,8 @@
 # Environment:
 #   CANDIDATE_BIN_DIR       adopt these binaries instead of building (release.yml
 #                           passes the ones extracted from the published image)
-#   PREVIOUS_BIN_DIR        0.1.3 binaries for CMP-UPGRADE; otherwise built once
-#                           from tag v0.1.3
+#   PREVIOUS_BIN_DIR        0.3.0 binaries for CMP-UPGRADE; otherwise built once
+#                           from tag v0.3.0
 #   GATE_MATRIX             defaults to release/gates.toml
 #   GATE_EVALUATE=0         run the gates but skip the evaluation (CI runs gates in
 #                           several jobs and evaluates once, in its report job)
@@ -72,14 +72,14 @@ if $needs_previous; then
     # Built from the tag, in its own worktree and target directory, so nothing
     # of the candidate's build can leak into it.
     worktree="$out/previous-src"
-    git -C "$repository_root" worktree add --detach "$worktree" v0.1.3 >/dev/null 2>&1 || true
+    git -C "$repository_root" worktree add --detach "$worktree" v0.3.0 >/dev/null 2>&1 || true
     (cd "$worktree" && cargo build --release --locked --bin record-store-server --bin record-store) || exit 75
     mkdir -p "$previous/bin"
     cp "$worktree/target/release/record-store" "$worktree/target/release/record-store-server" "$previous/bin/"
     cp "$worktree/record-store.example.toml" "$previous/"
   fi
   if [[ ! -f "$previous/record-store.example.toml" ]]; then
-    git -C "$repository_root" show v0.1.3:record-store.example.toml > "$previous/record-store.example.toml" 2>/dev/null \
+    git -C "$repository_root" show v0.3.0:record-store.example.toml > "$previous/record-store.example.toml" 2>/dev/null \
       || rm -f "$previous/record-store.example.toml"
   fi
   previous_args=(--previous "$previous")
