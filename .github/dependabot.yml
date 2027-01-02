@@ -61,6 +61,12 @@ updates:
     directory: /console
     schedule:
       interval: weekly
+    # typescript-eslint and eslint-config-next accept TypeScript below 6.1 only,
+    # so `npm ci` fails on anything newer. Raise this bound once both accept
+    # TypeScript 7: https://github.com/typescript-eslint/typescript-eslint/issues/10940
+    ignore:
+      - dependency-name: typescript
+        versions: [">=6.1.0"]
     groups:
       npm-minor-patch:
         patterns: ["*"]
