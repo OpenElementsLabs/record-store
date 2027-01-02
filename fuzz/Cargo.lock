@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-audit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-auth"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "jiff",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-events"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-metadata"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "record-store-core",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-s3"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-service"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "record-store-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
