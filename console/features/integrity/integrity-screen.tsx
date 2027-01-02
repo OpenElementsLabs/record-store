@@ -185,6 +185,12 @@ function FindingsCard({ inspection }: { readonly inspection: StorageInspection |
           hint: 'Bytes on disk that no object references. Safe to reclaim.',
         },
         {
+          label: 'Unfinished uploads',
+          value: inspection.unsettled_payloads,
+          tone: 'neutral',
+          hint: 'Files of uploads that are running or were interrupted. Reclaiming skips them.',
+        },
+        {
           label: 'Unrecognised data entries',
           value: inspection.unknown_data_entries,
           tone: 'warn',

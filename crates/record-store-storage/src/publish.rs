@@ -6,9 +6,13 @@
 //! multipart parts are published here so that both follow the same rule: the
 //! record is durable before the payload moves, and it goes only once the payload
 //! is either committed or removed.
+//!
+//! That rule is also what lets repair delete files while uploads are running. See
+//! [`LocalFilesystemStore::payload_state`].
 
 use std::{io, path::PathBuf};
 
+use record_store_core::ObjectId;
 use record_store_metadata::MetadataError;
 use tokio::fs;
 use tracing::warn;
@@ -35,6 +39,21 @@ pub(crate) enum PublicationStep {
     MetadataCommitted,
     /// An uncommitted payload is about to be removed.
     PayloadRemoval,
+    /// Someone else has looked for the recovery record of a payload and has not
+    /// asked the catalog about it yet.
+    RecordLookedUp,
+}
+
+/// What a file in its final location is known to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayloadState {
+    /// Its upload is still running or was interrupted, so it may yet turn out to
+    /// belong to a committed object.
+    Unsettled,
+    /// The catalog refers to it.
+    Referenced,
+    /// Nothing refers to it, and nothing ever will.
+    Orphaned,
 }
 
 /// A payload in its final location whose metadata outcome is still open.
@@ -107,6 +126,33 @@ impl LocalFilesystemStore {
             return Err(error);
         }
         Ok(published)
+    }
+
+    /// Tells what a payload is that was just seen in its final location.
+    ///
+    /// The order of the two questions is what makes [`PayloadState::Orphaned`]
+    /// final while uploads are running. A payload has a record from before it is
+    /// moved into place until its outcome is settled, so one without a record was
+    /// settled before the catalog is asked, and its object id is never published
+    /// again. Asked the other way round, an upload could commit and drop its
+    /// record between the two answers, and a live object would look abandoned.
+    pub(crate) async fn payload_state(
+        &self,
+        object_id: ObjectId,
+    ) -> Result<PayloadState, StorageError> {
+        let unsettled = fs::try_exists(self.layout.publication_path(object_id))
+            .await
+            .map_err(|source| filesystem("look up publication record", source))?;
+        self.publication_step(PublicationStep::RecordLookedUp)
+            .await?;
+        if unsettled {
+            return Ok(PayloadState::Unsettled);
+        }
+        if self.metadata.payload_referenced(object_id).await? {
+            Ok(PayloadState::Referenced)
+        } else {
+            Ok(PayloadState::Orphaned)
+        }
     }
 
     /// Settles a payload whose metadata is committed.
