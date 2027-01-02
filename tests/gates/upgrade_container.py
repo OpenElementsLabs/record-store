@@ -2,17 +2,18 @@
 """CMP-UPGRADE-CONTAINER: the upgrade guide works, as written, with real images.
 
 CMP-UPGRADE proves the upgrade path with the binaries. This gate proves the
-*document*: it runs the published 0.1.3 image, then follows
+*document*: it runs the published 0.3.0 image, then follows
 docs/deployment/upgrading.md with an image built from this commit -- stop with
 the drain window, back up with the new image through --volumes-from, verify
-the backup, check the configuration, start, verify the data -- and then the
-documented rollback: move the data aside, restore the pre-upgrade backup with
-the new image, start the previous image, and verify the pre-upgrade state.
+the backup, check the configuration, start, verify the data -- and then both
+documented ways back: start the previous image on the upgraded data, and move the
+data aside, restore the pre-upgrade backup with the new image, start the previous
+image, and verify the pre-upgrade state.
 
 It also refuses to drift from the guide: every command form it runs must still
 appear in upgrading.md, so a change to one without the other fails here.
 
-Needs Docker, a network able to pull ghcr.io/openelementslabs/record-store:0.1.3,
+Needs Docker, a network able to pull ghcr.io/openelementslabs/record-store:0.3.0,
 and passwordless sudo to give the bind mounts to uid 10001 (GitHub-hosted
 runners have all three). Without Docker it is an infrastructure error, never a
 pass.
@@ -33,7 +34,7 @@ from pathlib import Path
 
 from gatelib import REPOSITORY_ROOT, Gate, InfrastructureError
 
-PREVIOUS_IMAGE = os.environ.get("GATE_PREVIOUS_IMAGE", "ghcr.io/openelementslabs/record-store:0.1.3")
+PREVIOUS_IMAGE = os.environ.get("GATE_PREVIOUS_IMAGE", "ghcr.io/openelementslabs/record-store:0.3.0")
 CANDIDATE_IMAGE = "record-store-gate:candidate"
 API_PORT = 47701
 S3_PORT = 47700
@@ -47,6 +48,7 @@ DOCUMENTED = [
     'verify-backup /backups/pre-upgrade --level full',
     '"$NEW" check-config',
     '--volumes-from record-store --env-file /etc/record-store/env "$NEW" doctor',
+    "ghcr.io/openelementslabs/record-store:<previous>",
     "mv /var/lib/record-store /var/lib/record-store.failed",
     "chown 10001:10001 /var/lib/record-store",
     "restore /backups/pre-upgrade --level full",
@@ -131,25 +133,25 @@ def main(gate: Gate) -> None:
         "candidate": docker("image", "inspect", CANDIDATE_IMAGE, "--format", "{{.Id}}").stdout.strip(),
     }
     (logs / "build.log").write_text(built.stdout[-20000:] + built.stderr[-20000:])
-    containers = ["record-store", "record-store-new", "record-store-rollback", "record-store-downgrade"]
+    containers = ["record-store", "record-store-new", "record-store-rollback", "record-store-swapped-back"]
     try:
         for name in containers:
             docker("rm", "--force", name, check=False)
 
-        # --- 0.1.3, running as operators run it --------------------------------
+        # --- 0.3.0, running as operators run it --------------------------------
         run_server("record-store", PREVIOUS_IMAGE, data, env_file)
-        gate.require("0.1.3 starts from its published image", wait_ready("record-store"))
+        gate.require("0.3.0 starts from its published image", wait_ready("record-store"))
         payload = secrets.token_bytes(1 << 20)
         digest = hashlib.sha256(payload).hexdigest()
-        gate.require("0.1.3 creates a bucket", api(token, "POST", "/api/v1/buckets", json.dumps({"name": "upgrade"}).encode(), "application/json")[0] in (200, 201))
+        gate.require("0.3.0 creates a bucket", api(token, "POST", "/api/v1/buckets", json.dumps({"name": "upgrade"}).encode(), "application/json")[0] in (200, 201))
         status, _ = api(token, "PUT", "/api/v1/buckets/upgrade/object/before.bin", payload, "application/octet-stream")
-        gate.require("0.1.3 stores an object", status in (200, 201), status)
+        gate.require("0.3.0 stores an object", status in (200, 201), status)
 
         # --- the upgrade, step by step as documented ----------------------------
         started = time.monotonic()
         docker("stop", "--time", "40", "record-store")
         exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", "record-store").stdout.strip()
-        gate.check("step 1: 0.1.3 stops cleanly within the drain window",
+        gate.check("step 1: 0.3.0 stops cleanly within the drain window",
                    exit_code == "0" and time.monotonic() - started < 40, {"exit_code": exit_code})
         backup = docker("run", "--rm", "--volumes-from", "record-store", "--volume", f"{backups}:/backups",
                         "--env-file", str(env_file), CANDIDATE_IMAGE, "backup", "/backups/pre-upgrade", check=False)
@@ -163,30 +165,30 @@ def main(gate: Gate) -> None:
                    (checked.stdout + checked.stderr)[-500:])
         doctor = docker("run", "--rm", "--volumes-from", "record-store", "--env-file", str(env_file),
                         CANDIDATE_IMAGE, "doctor", check=False)
-        gate.check("step 5: doctor finds nothing that would stop the new image starting on the 0.1.3 data",
+        gate.check("step 5: doctor finds nothing that would stop the new image starting on the 0.3.0 data",
                    doctor.returncode == 0, (doctor.stdout + doctor.stderr)[-800:])
         run_server("record-store-new", CANDIDATE_IMAGE, data, env_file)
-        gate.require("step 6: the new image starts on the 0.1.3 data", wait_ready("record-store-new"))
+        gate.require("step 6: the new image starts on the 0.3.0 data", wait_ready("record-store-new"))
         status, body = api(token, "GET", "/api/v1/buckets/upgrade/object-content/before.bin")
-        gate.check("step 7: the object written by 0.1.3 reads back byte for byte",
+        gate.check("step 7: the object written by 0.3.0 reads back byte for byte",
                    status == 200 and hashlib.sha256(body).hexdigest() == digest, status)
         status, _ = api(token, "PUT", "/api/v1/buckets/upgrade/object/after.bin", b"written after upgrade", "application/octet-stream")
         gate.check("the upgraded deployment accepts writes", status in (200, 201), status)
         docker("stop", "--time", "40", "record-store-new")
 
-        # --- the downgrade the guide warns about --------------------------------
-        docker("run", "--detach", "--name", "record-store-downgrade", "--env-file", str(env_file),
-               "--volume", f"{data}:/var/lib/record-store", PREVIOUS_IMAGE)
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and docker("inspect", "--format", "{{.State.Running}}", "record-store-downgrade").stdout.strip() == "true":
-            time.sleep(1)
-        downgrade_exit = docker("inspect", "--format", "{{.State.ExitCode}}", "record-store-downgrade").stdout.strip()
-        downgrade_log = docker("logs", "record-store-downgrade", check=False)
-        (logs / "downgrade.log").write_text(downgrade_log.stdout + downgrade_log.stderr)
-        gate.check("the previous image refuses the upgraded data directory, as the guide says",
-                   downgrade_exit not in ("", "0"), {"exit_code": downgrade_exit})
+        # --- going back by swapping the image -----------------------------------
+        run_server("record-store-swapped-back", PREVIOUS_IMAGE, data, env_file)
+        gate.require("swap back: the previous image starts on the upgraded data, as the guide says",
+                     wait_ready("record-store-swapped-back"))
+        status, body = api(token, "GET", "/api/v1/buckets/upgrade/object-content/before.bin")
+        gate.check("swap back: the pre-upgrade object reads back byte for byte",
+                   status == 200 and hashlib.sha256(body).hexdigest() == digest, status)
+        status, body = api(token, "GET", "/api/v1/buckets/upgrade/object-content/after.bin")
+        gate.check("swap back: the write made after the upgrade reads back",
+                   status == 200 and body == b"written after upgrade", status)
+        docker("stop", "--time", "40", "record-store-swapped-back")
 
-        # --- the documented rollback ---------------------------------------------
+        # --- going back by restoring the backup ----------------------------------
         failed = data.with_name(data.name + ".failed")
         subprocess.run(["sudo", "mv", str(data), str(failed)], check=True)
         owned_directory(data)

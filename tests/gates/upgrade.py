@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 """CMP-UPGRADE: data written by the previous release is served correctly after upgrade.
 
-The supported path into this release is from 0.1.3 (CHANGELOG: 0.1.3 converts
-every redb file to format v3; this release cannot read v2). This gate runs the
-real 0.1.3 binaries -- built from the v0.1.3 tag or extracted from its
-published image, never simulated -- to write a data directory with every kind
-of state 0.1.3 had, and then follows docs/deployment/upgrading.md with the
-candidate:
+The supported path into a release is from the previous minor release
+(docs/reference/compatibility.md). This gate runs the real 0.3.0 binaries --
+built from the v0.3.0 tag or extracted from its published image, never
+simulated -- to write a data directory with every kind of state 0.3.0 has, and
+then follows docs/deployment/upgrading.md with the candidate:
 
-  1. back up the stopped 0.1.3 deployment and verify the backup;
+  1. back up the stopped 0.3.0 deployment and verify the backup;
   2. validate the old configuration with the new binary (`check-config`);
   3. start the candidate on the same data directory and check everything the
      previous release served is still served, byte for byte, still protected;
-  4. confirm the downgrade boundary: 0.1.3 refuses to serve the upgraded
-     directory and leaves it byte-identical (its message is recorded, not
-     asserted -- that text belongs to a release already published);
-  5. roll back the documented way -- restore the pre-upgrade backup into an
-     empty directory -- and confirm 0.1.3 serves the pre-upgrade state again.
+  4. go back by swapping the binary: 0.3.0 opens the upgraded directory and
+     serves everything in it, including what the candidate wrote;
+  5. roll back the other documented way -- restore the pre-upgrade backup into
+     an empty directory -- and confirm 0.3.0 serves the pre-upgrade state again.
 
-0.1.3 ships no `server backup`/`restore`, so steps 1 and 5 necessarily use the
-candidate's CLI. Step 1 therefore also asserts that taking the backup leaves
-the 0.1.3 data directory byte-identical: a backup that migrated its source
-would destroy the rollback it exists to provide.
+Step 4 holds because this release keeps 0.3.0's metadata schema. A release that
+changes the schema fails here. It then has to replace the step with a check
+that the previous release refuses the directory and leaves it unchanged, and
+say so in the changelog and the upgrade guide.
+
+Steps 1 and 5 use the candidate's CLI, as the guide does. Step 1 therefore also
+asserts that taking the backup leaves the 0.3.0 data directory byte-identical: a
+backup that migrated its source would destroy the rollback it exists to provide.
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ from gatelib import (
 )
 
 MIB = 1024 * 1024
-PREVIOUS_VERSION = "0.1.3"
+PREVIOUS_VERSION = "0.3.0"
 
 
 def tree_digest(root: Path) -> dict[str, str]:
@@ -109,7 +111,24 @@ def populate(server: Server, rng: random.Random) -> dict:
     return state
 
 
-def verify_state(gate: Gate, server: Server, state: dict, label: str, *, candidate: bool) -> None:
+def write_after_upgrade(server: Server, rng: random.Random) -> dict:
+    """Writes an object and a multipart object, and returns their digests."""
+    client = server.s3()
+    written = {}
+    body = rng.randbytes(40_000)
+    client.put_object(Bucket="upgrade-data", Key="written-after-upgrade", Body=body)
+    written[("upgrade-data", "written-after-upgrade")] = sha256_bytes(body)
+    upload = client.create_multipart_upload(Bucket="upgrade-data", Key="multipart-after-upgrade")["UploadId"]
+    body = rng.randbytes(300_000)
+    etag = client.upload_part(Bucket="upgrade-data", Key="multipart-after-upgrade", UploadId=upload,
+                              PartNumber=1, Body=body)["ETag"]
+    client.complete_multipart_upload(Bucket="upgrade-data", Key="multipart-after-upgrade", UploadId=upload,
+                                     MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": etag}]})
+    written[("upgrade-data", "multipart-after-upgrade")] = sha256_bytes(body)
+    return written
+
+
+def verify_state(gate: Gate, server: Server, state: dict, label: str) -> None:
     client = server.s3()
     wrong = []
     for (bucket, key), digest in sorted(state["objects"].items()):
@@ -118,7 +137,7 @@ def verify_state(gate: Gate, server: Server, state: dict, label: str, *, candida
                 wrong.append(key)
         except Exception as error:  # noqa: BLE001
             wrong.append(f"{key}: {type(error).__name__}")
-    gate.check(f"{label}: every object written by {PREVIOUS_VERSION} reads back with its bytes", not wrong, wrong[:10])
+    gate.check(f"{label}: every object reads back with its bytes", not wrong, wrong[:10])
     lost = []
     for (bucket, key, version), digest in sorted(state["versions"].items()):
         try:
@@ -161,16 +180,15 @@ def verify_state(gate: Gate, server: Server, state: dict, label: str, *, candida
     rules = server.api("GET", "/api/v1/buckets/upgrade-data/lifecycle")
     rule_list = rules if isinstance(rules, list) else rules.get("rules", [])
     gate.check(f"{label}: lifecycle rules survive", any(r.get("prefix") == "tmp/" for r in rule_list), rules)
-    if candidate:
-        intact, chain = audit_chain_intact(server)
-        gate.check(f"{label}: the audit chain verifies", intact, chain)
-        inspection = server.api("GET", "/api/v1/storage/inspect?maximum_entries=1000000")
-        gate.check(f"{label}: storage inspection is clean",
-                   inspection.get("metadata_without_data") == 0 and inspection.get("data_without_metadata") == 0,
-                   inspection)
-        for bucket in ("upgrade-data", "upgrade-versions"):
-            result = server.api("POST", f"/api/v1/verify/buckets/{bucket}")
-            gate.check(f"{label}: integrity verification of {bucket} finds no failure", result.get("failures") == 0, result)
+    intact, chain = audit_chain_intact(server)
+    gate.check(f"{label}: the audit chain verifies", intact, chain)
+    inspection = server.api("GET", "/api/v1/storage/inspect?maximum_entries=1000000")
+    gate.check(f"{label}: storage inspection is clean",
+               inspection.get("metadata_without_data") == 0 and inspection.get("data_without_metadata") == 0,
+               inspection)
+    for bucket in ("upgrade-data", "upgrade-versions"):
+        result = server.api("POST", f"/api/v1/verify/buckets/{bucket}")
+        gate.check(f"{label}: integrity verification of {bucket} finds no failure", result.get("failures") == 0, result)
 
 
 def main(gate: Gate) -> None:
@@ -184,7 +202,7 @@ def main(gate: Gate) -> None:
     if described["reported_version"] != f"record-store {PREVIOUS_VERSION}":
         raise InfrastructureError(f"previous binaries report {described['reported_version']!r}")
     rng = random.Random(int(options["seed"]))
-    # 0.1.3's own example configuration: shipped next to its binaries by
+    # The previous release's own example configuration: shipped next to its binaries by
     # run-stage.sh and the CI job that builds them, or read from the tag.
     config_file = gate.work_directory / "previous-example.toml"
     shipped = previous.directory.parent / "record-store.example.toml"
@@ -207,10 +225,10 @@ def main(gate: Gate) -> None:
                      name=f"upgrade-{mode}-{PREVIOUS_VERSION}", expected_version=PREVIOUS_VERSION)
         old.start()
         state = populate(old, rng)
-        verify_state(gate, old, state, f"{mode} on {PREVIOUS_VERSION}", candidate=False)
+        verify_state(gate, old, state, f"{mode} on {PREVIOUS_VERSION}")
         old.stop()
 
-        # 1. Pre-upgrade backup, taken the only way the docs allow on 0.1.3.
+        # 1. Pre-upgrade backup, taken with the new CLI as the guide does.
         before = tree_digest(data)
         new = Server(artifact, data, logs, credentials=credentials, encrypted=encrypted, name=f"upgrade-{mode}-candidate")
         backup = gate.work_directory / mode / "pre-upgrade"
@@ -233,29 +251,19 @@ def main(gate: Gate) -> None:
         startup = new.start()
         gate.metric(f"{mode}_upgrade_first_start_seconds", startup, "s", limit=5.0,
                     basis="container start period in deploy/docker/Dockerfile HEALTHCHECK is 5 s")
-        verify_state(gate, new, state, f"{mode} after upgrade", candidate=True)
-        new.s3().put_object(Bucket="upgrade-data", Key="written-after-upgrade", Body=b"new")
-        gate.check(f"{mode}: the upgraded deployment accepts writes",
-                   read_all(new.s3(), "upgrade-data", "written-after-upgrade") == b"new")
+        verify_state(gate, new, state, f"{mode} after upgrade")
+        upgraded = {**state, "objects": {**state["objects"], **write_after_upgrade(new, rng)}}
+        verify_state(gate, new, upgraded, f"{mode} after upgrade and new writes")
         new.stop()
 
-        # 4. Downgrade is refused, explicitly, and harmlessly.
-        upgraded = tree_digest(data)
-        code, text = old.start_expecting_refusal()
-        gate.check(f"{mode}: {PREVIOUS_VERSION} refuses the upgraded data directory",
-                   code not in (None, 0), text.strip()[-400:])
-        # What the refusal *says* is decided by the already-published 0.1.3,
-        # which this release cannot change; what this release controls is that
-        # the refusal happens, harms nothing, and is documented. The text is
-        # kept as evidence for the upgrade notes.
-        explained = "newer" in text.lower() or "schema" in text.lower()
-        gate.context[f"{mode}_downgrade_refusal"] = {"exit_code": code, "explains_schema": explained,
-                                                    "tail": text.strip()[-600:]}
-        if not explained:
-            gate.note(f"{mode}: {PREVIOUS_VERSION} refuses upgraded data by panicking, without naming the schema")
-        gate.check(f"{mode}: the refused downgrade changed nothing on disk", tree_digest(data) == upgraded)
+        # 4. Going back by swapping the binary.
+        swapped = Server(previous, data, logs, credentials=credentials, encrypted=encrypted,
+                         name=f"upgrade-{mode}-swapped-back", expected_version=PREVIOUS_VERSION)
+        swapped.start()
+        verify_state(gate, swapped, upgraded, f"{mode} swapped back to {PREVIOUS_VERSION}")
+        swapped.stop()
 
-        # 5. The documented rollback: restore the pre-upgrade backup, run the old binary.
+        # 5. Going back by restoring the pre-upgrade backup.
         shutil.move(str(data), str(data.with_name("data.failed")))
         restored = new.cli("server", "restore", str(backup), "--level", "full")
         gate.require(f"{mode}: the pre-upgrade backup restores into an empty directory",
@@ -263,7 +271,7 @@ def main(gate: Gate) -> None:
         rolled_back = Server(previous, data, logs, credentials=credentials, encrypted=encrypted,
                              name=f"upgrade-{mode}-rollback", expected_version=PREVIOUS_VERSION)
         rolled_back.start()
-        verify_state(gate, rolled_back, state, f"{mode} rolled back to {PREVIOUS_VERSION}", candidate=False)
+        verify_state(gate, rolled_back, state, f"{mode} rolled back to {PREVIOUS_VERSION}")
         try:
             rolled_back.s3().head_object(Bucket="upgrade-data", Key="written-after-upgrade")
             present = True
